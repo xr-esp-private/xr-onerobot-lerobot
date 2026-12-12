@@ -1,4 +1,9 @@
-"""List and delete local LeRobot datasets. Recording writes under HF_LEROBOT_HOME."""
+"""List and delete local LeRobot datasets. Recording writes under HF_LEROBOT_HOME.
+
+This module is not named datasets.py. That name would hide the Hugging Face
+datasets package, and lerobot-record then fails with
+``cannot import name 'Dataset' from 'datasets'``.
+"""
 
 from __future__ import annotations
 

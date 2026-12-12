@@ -1,4 +1,5 @@
 import json
+import math
 import os
 import tempfile
 import threading
@@ -7,7 +8,8 @@ import unittest
 from pathlib import Path
 
 import cameras
-import datasets
+import dataset_store
+import head_control
 import session
 
 
@@ -115,8 +117,120 @@ class CameraTopicTests(unittest.TestCase):
 
     def test_page_exposes_the_three_controls(self):
         html = (Path(__file__).resolve().parent / "static" / "index.html").read_text(encoding="utf-8")
-        for text in ("结束并保存", "进入遥操", "开始录制", "示教臂 左", "整机 右", "删除", "录制时间到，正在保存"):
+        for text in (
+            "结束并保存",
+            "进入遥操",
+            "开始录制",
+            "示教臂 左",
+            "整机 右",
+            "删除",
+            "录制时间到，正在保存",
+            "头部调整",
+            "抬头 +5°",
+            "低头 -5°",
+            "左转 +5°",
+            "右转 -5°",
+            "回正 0°",
+        ):
             self.assertIn(text, html)
+
+
+class HeadControlTests(unittest.TestCase):
+    def test_pitch_steps_publish_only_pitch_and_clamp(self):
+        sent = []
+        clock = [0.0]
+        ctrl = head_control.HeadController(
+            publisher=lambda names, pos: sent.append((names, pos)),
+            clock=lambda: clock[0],
+        )
+
+        st = ctrl.step("pitch", 5)
+        self.assertEqual(st["pitch_deg"], 5.0)
+        self.assertEqual(sent[-1][0], [head_control.PITCH_JOINT])
+        self.assertAlmostEqual(sent[-1][1][0], math.radians(5.0))
+
+        st = ctrl.step("pitch", -5)
+        self.assertEqual(st["pitch_deg"], 0.0)
+        self.assertEqual(sent[-1][0], [head_control.PITCH_JOINT])
+        self.assertAlmostEqual(sent[-1][1][0], 0.0)
+
+        for _ in range(7):
+            ctrl.step("pitch", 5)
+        self.assertEqual(ctrl.status()["pitch_deg"], 28.0)
+        self.assertAlmostEqual(sent[-1][1][0], math.radians(28.0))
+
+        for _ in range(15):
+            ctrl.step("pitch", -5)
+        self.assertEqual(ctrl.status()["pitch_deg"], -28.0)
+        self.assertAlmostEqual(sent[-1][1][0], math.radians(-28.0))
+
+    def test_yaw_steps_publish_only_yaw_and_clamp(self):
+        sent = []
+        ctrl = head_control.HeadController(
+            publisher=lambda names, pos: sent.append((names, pos)),
+        )
+
+        st = ctrl.step("yaw", 5)
+        self.assertEqual(st["yaw_deg"], 5.0)
+        self.assertEqual(sent[-1][0], [head_control.YAW_JOINT])
+        self.assertAlmostEqual(sent[-1][1][0], math.radians(5.0))
+
+        for _ in range(20):
+            ctrl.step("yaw", 5)
+        self.assertEqual(ctrl.status()["yaw_deg"], 90.0)
+        self.assertAlmostEqual(sent[-1][1][0], math.radians(90.0))
+
+        for _ in range(40):
+            ctrl.step("yaw", -5)
+        self.assertEqual(ctrl.status()["yaw_deg"], -90.0)
+        self.assertAlmostEqual(sent[-1][1][0], math.radians(-90.0))
+
+    def test_rapid_steps_accumulate_then_sync_from_fresh_feedback(self):
+        sent = []
+        clock = [10.0]
+        ctrl = head_control.HeadController(
+            publisher=lambda names, pos: sent.append((names, pos)),
+            clock=lambda: clock[0],
+        )
+
+        ctrl.update_feedback(pitch_deg=3.0, yaw_deg=-2.0)
+        st = ctrl.step("pitch", 5)
+        self.assertEqual(st["pitch_deg"], 8.0)
+
+        clock[0] = 10.2
+        ctrl.update_feedback(pitch_deg=4.0)
+        st = ctrl.step("pitch", 5)
+        self.assertEqual(st["pitch_deg"], 13.0)
+
+        clock[0] = 13.0
+        ctrl.update_feedback(pitch_deg=11.0, yaw_deg=-2.0)
+        st = ctrl.step("pitch", -5)
+        self.assertEqual(st["pitch_deg"], 6.0)
+        self.assertAlmostEqual(sent[-1][1][0], math.radians(6.0))
+
+    def test_center_publishes_both_joints_at_zero(self):
+        sent = []
+        ctrl = head_control.HeadController(
+            publisher=lambda names, pos: sent.append((names, pos)),
+        )
+        ctrl.step("pitch", 5)
+        ctrl.step("yaw", -5)
+        st = ctrl.center()
+        self.assertEqual(st["pitch_deg"], 0.0)
+        self.assertEqual(st["yaw_deg"], 0.0)
+        self.assertEqual(sent[-1][0], [head_control.PITCH_JOINT, head_control.YAW_JOINT])
+        self.assertEqual(sent[-1][1], [0.0, 0.0])
+
+    def test_rejects_invalid_step_inputs(self):
+        for bad in (
+            {"axis": "roll", "delta_deg": 5},
+            {"axis": "pitch", "delta_deg": 0},
+            {"axis": "yaw", "delta_deg": 35},
+            {"axis": "pitch", "delta_deg": True},
+            {"axis": "pitch", "delta_deg": ""},
+        ):
+            with self.assertRaises(ValueError):
+                head_control.parse_head_step(bad)
 
 
 class DatasetTests(unittest.TestCase):
@@ -127,12 +241,12 @@ class DatasetTests(unittest.TestCase):
             (root / "meta").mkdir(parents=True)
             (root / "meta" / "info.json").write_text(json.dumps({"total_episodes": 2}), encoding="utf-8")
             (home / "notes.txt").write_text("keep", encoding="utf-8")
-            rows = datasets.list_datasets(home)
+            rows = dataset_store.list_datasets(home)
             self.assertEqual(rows[0]["repo_id"], "my/test_1")
             self.assertEqual(rows[0]["episodes"], 2)
             with self.assertRaises(ValueError):
-                datasets.delete_dataset("../notes.txt", home)
-            datasets.delete_dataset("my/test_1", home)
+                dataset_store.delete_dataset("../notes.txt", home)
+            dataset_store.delete_dataset("my/test_1", home)
             self.assertFalse(root.exists())
             self.assertTrue((home / "notes.txt").exists())
 

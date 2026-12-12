@@ -14,13 +14,15 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-import datasets
+import dataset_store
 from cameras import ARM_KEYS, NAMES, CameraHub
+from head_control import HeadController, default_head_status, parse_head_step
 from session import Session, SessionBusy, SessionIdle, parse_record_form
 
 INDEX = Path(__file__).resolve().parent / "static" / "index.html"
 SESSION: Session | None = None
 HUB: CameraHub | None = None
+HEAD: HeadController | None = None
 logger = logging.getLogger("xr-onerobot")
 
 
@@ -41,7 +43,7 @@ class Handler(BaseHTTPRequestHandler):
             self._send_json(200, _status())
             return
         if path == "/api/datasets":
-            self._send_json(200, {"datasets": datasets.list_datasets()})
+            self._send_json(200, {"datasets": dataset_store.list_datasets()})
             return
         marker = "/stream.mjpeg"
         prefix = "/api/cameras/"
@@ -68,8 +70,17 @@ class Handler(BaseHTTPRequestHandler):
             elif path == "/api/datasets/delete":
                 if _recording():
                     raise ValueError("正在录制，先结束再删除。")
-                datasets.delete_dataset(str(body.get("repo_id", "")))
-                self._send_json(200, {"ok": True, "datasets": datasets.list_datasets()})
+                dataset_store.delete_dataset(str(body.get("repo_id", "")))
+                self._send_json(200, {"ok": True, "datasets": dataset_store.list_datasets()})
+            elif path == "/api/head/step":
+                axis, delta_deg = parse_head_step(body)
+                if HEAD is None:
+                    raise RuntimeError("头部控制未初始化。")
+                self._send_json(200, {"ok": True, "head": HEAD.step(axis, delta_deg)})
+            elif path == "/api/head/center":
+                if HEAD is None:
+                    raise RuntimeError("头部控制未初始化。")
+                self._send_json(200, {"ok": True, "head": HEAD.center()})
             else:
                 self._send_json(404, {"ok": False, "error": "没有这个地址。"})
         except SessionBusy as exc:
@@ -78,6 +89,8 @@ class Handler(BaseHTTPRequestHandler):
             self._send_json(409, {"ok": False, "error": str(exc), **_status()})
         except ValueError as exc:
             self._send_json(400, {"ok": False, "error": str(exc)})
+        except RuntimeError as exc:
+            self._send_json(503, {"ok": False, "error": str(exc), **_status()})
         except TimeoutError as exc:
             self._send_json(504, {"ok": False, "error": str(exc), **_status()})
         except Exception as exc:
@@ -165,6 +178,7 @@ def _status() -> dict:
         payload["joints"] = HUB.joints()
     else:
         payload["joints"] = {key: {"ok": False, "age_s": None, "positions": []} for key in ARM_KEYS}
+    payload["head"] = HEAD.status() if HEAD is not None else default_head_status()
     return payload
 
 
@@ -181,7 +195,7 @@ def _lan_url(port: int) -> str:
 
 
 def main() -> None:
-    global SESSION, HUB
+    global SESSION, HUB, HEAD
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     parser = argparse.ArgumentParser(description="H1 示教录制网页")
     parser.add_argument("--host", default="0.0.0.0")
@@ -189,6 +203,8 @@ def main() -> None:
     args = parser.parse_args()
     HUB = CameraHub()
     HUB.start()
+    HEAD = HeadController()
+    HEAD.start()
     SESSION = Session()
     server = AppServer((args.host, args.port), Handler)
     print(f"本机打开 http://127.0.0.1:{args.port}", flush=True)
@@ -206,6 +222,7 @@ def main() -> None:
             SESSION.wait()
     finally:
         server.server_close()
+        HEAD.close()
         HUB.close()
 
 

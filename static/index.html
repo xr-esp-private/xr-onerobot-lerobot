@@ -90,9 +90,36 @@
     .arm.live .hint { color: var(--signal); }
     .arm.stale .hint, .arm.missing .hint { color: var(--danger); }
     .arm ol { display: flex; flex-wrap: wrap; gap: 4px 10px; margin: 0; padding: 0; list-style: none; font-variant-numeric: tabular-nums; }
-    .datasets {
+    .side {
       grid-column: 2;
       grid-row: 1 / span 2;
+      min-width: 0;
+      min-height: 0;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+    .head-ctrl {
+      flex: none;
+      background: var(--panel);
+      padding: 10px 12px;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+    .head-top {
+      display: flex;
+      justify-content: space-between;
+      align-items: baseline;
+      gap: 8px;
+    }
+    .head-ctrl h2 { margin: 0; font-size: 0.95rem; }
+    .head-ctrl .hint { margin: 0; font-size: 0.82rem; font-variant-numeric: tabular-nums; }
+    .head-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px; }
+    .head-ctrl button { padding: 6px 8px; }
+    #head-msg { min-height: 1.2em; color: var(--danger); }
+    .datasets {
+      flex: 1 1 0;
       min-width: 0;
       min-height: 0;
       display: flex;
@@ -136,7 +163,8 @@
       .shell { grid-template-columns: 1fr; height: auto; overflow: auto; }
       html, body { overflow: auto; }
       .stage { grid-template-columns: 1fr; grid-template-rows: auto auto auto; height: auto; padding: 12px 16px 16px; }
-      .datasets, .monitors { grid-column: 1; grid-row: auto; }
+      .side, .monitors { grid-column: 1; grid-row: auto; }
+      .datasets { flex: none; min-height: 10rem; }
     }
     @media (prefers-reduced-motion: reduce) {
       * { scroll-behavior: auto; }
@@ -200,10 +228,26 @@
         </figure>
       </div>
     </section>
-    <section class="datasets" aria-label="已录数据">
-      <h2>已录数据</h2>
-      <ul id="dataset-list"></ul>
-    </section>
+    <div class="side">
+      <section class="head-ctrl" aria-label="头部调整">
+        <div class="head-top">
+          <h2>头部调整</h2>
+          <p class="hint" id="head-readout">上下 0°　左右 0°</p>
+        </div>
+        <div class="head-grid">
+          <button type="button" class="head-step" data-axis="pitch" data-delta="5">抬头 +5°</button>
+          <button type="button" class="head-step" data-axis="pitch" data-delta="-5">低头 -5°</button>
+          <button type="button" class="head-step" data-axis="yaw" data-delta="5">左转 +5°</button>
+          <button type="button" class="head-step" data-axis="yaw" data-delta="-5">右转 -5°</button>
+        </div>
+        <button type="button" id="head-center">回正 0°</button>
+        <p class="fine" id="head-msg" role="status"></p>
+      </section>
+      <section class="datasets" aria-label="已录数据">
+        <h2>已录数据</h2>
+        <ul id="dataset-list"></ul>
+      </section>
+    </div>
     </div>
   </div>
   <script>
@@ -226,8 +270,13 @@
     const form = document.getElementById("record-form");
     const fields = [...form.querySelectorAll("input")];
     const datasetList = document.getElementById("dataset-list");
+    const headReadout = document.getElementById("head-readout");
+    const headMsg = document.getElementById("head-msg");
+    const headStepBtns = [...document.querySelectorAll(".head-step")];
+    const headCenterBtn = document.getElementById("head-center");
     let posted = false;
     let localError = "";
+    let headLocalError = "";
     let spokenId = "";
 
     function formBody() {
@@ -308,6 +357,7 @@
         resultEl.textContent = "";
       }
       paintJoints(state.joints);
+      paintHead(state.head);
       if (phase === "recording") spokenId = "";
       if (state.announce === "timeout") speakTimeout(state.dataset_id);
       const cameras = state.cameras && state.cameras.streams || {};
@@ -347,6 +397,38 @@
           arm.classList.add("stale");
           hint.textContent = "反馈中断";
         }
+      }
+    }
+
+    function paintHead(head) {
+      if (!head) return;
+      const pitch = head.pitch_deg == null ? 0 : head.pitch_deg;
+      const yaw = head.yaw_deg == null ? 0 : head.yaw_deg;
+      headReadout.textContent = "上下 " + pitch + "°　左右 " + yaw + "°";
+      if (headLocalError) {
+        headMsg.textContent = headLocalError;
+      } else if (head.error && !head.running) {
+        headMsg.textContent = head.error;
+      } else {
+        headMsg.textContent = "";
+      }
+    }
+
+    async function postHead(url, body) {
+      headLocalError = "";
+      try {
+        const response = await fetch(url, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: body ? JSON.stringify(body) : "{}"
+        });
+        const payload = await response.json();
+        if (!response.ok) headLocalError = payload.error || "头部调整没有完成。";
+        if (payload.head) paintHead(payload.head);
+        else headMsg.textContent = headLocalError;
+      } catch (error) {
+        headLocalError = "页面和本机服务断开了。";
+        headMsg.textContent = headLocalError;
       }
     }
 
@@ -433,6 +515,15 @@
       post("/api/record/start", formBody());
     });
     stopBtn.addEventListener("click", () => post("/api/record/stop"));
+    for (const btn of headStepBtns) {
+      btn.addEventListener("click", () => {
+        postHead("/api/head/step", {
+          axis: btn.dataset.axis,
+          delta_deg: Number(btn.dataset.delta)
+        });
+      });
+    }
+    headCenterBtn.addEventListener("click", () => postHead("/api/head/center"));
     for (const name of names) {
       const canvas = document.getElementById("cam-" + name);
       const ctx = canvas.getContext("2d");
