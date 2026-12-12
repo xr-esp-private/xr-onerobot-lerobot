@@ -1,3 +1,5 @@
+import importlib.util
+import inspect
 import json
 import math
 import os
@@ -5,8 +7,12 @@ import tempfile
 import threading
 import time
 import unittest
+import urllib.error
+import urllib.request
 from pathlib import Path
+from types import SimpleNamespace
 
+import app
 import cameras
 import dataset_store
 import head_control
@@ -131,6 +137,13 @@ class CameraTopicTests(unittest.TestCase):
             "左转 +5°",
             "右转 -5°",
             "回正 0°",
+            "readMjpeg",
+            "createImageBitmap",
+            "回放",
+            "player-dialog",
+            "释放示教臂",
+            "/api/leader/release",
+            'id="duration" name="duration_s" type="number" min="1" max="3600" step="1" value="300"',
         ):
             self.assertIn(text, html)
 
@@ -253,6 +266,272 @@ class DatasetTests(unittest.TestCase):
     def test_timeout_is_not_a_manual_stop(self):
         self.assertFalse(session.stopped_by_user({"stop_recording": False}))
         self.assertTrue(session.stopped_by_user({"stop_recording": True}))
+
+    def test_lists_videos_and_resolves_safe_paths(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            root = home / "my" / "test_1"
+            (root / "meta").mkdir(parents=True)
+            (root / "meta" / "info.json").write_text(
+                json.dumps({"total_episodes": 1, "total_frames": 300, "fps": 30}),
+                encoding="utf-8",
+            )
+            for cam in ("right", "left", "head"):
+                vdir = root / "videos" / f"observation.images.{cam}" / "chunk-000"
+                vdir.mkdir(parents=True)
+                (vdir / "file-000.mp4").write_bytes(b"mp4-" + cam.encode("ascii"))
+
+            rows = dataset_store.list_datasets(home)
+            self.assertEqual(rows[0]["duration_s"], 10.0)
+            self.assertEqual([item["camera"] for item in rows[0]["videos"]], ["head", "left", "right"])
+            resolved = dataset_store.resolve_video_path(
+                "my/test_1", "observation.images.head/chunk-000/file-000.mp4", home
+            )
+            self.assertEqual(resolved.read_bytes(), b"mp4-head")
+
+            for bad_path in (
+                "../meta/info.json",
+                "/etc/passwd",
+                "observation.images.head/chunk-000/file-000.txt",
+                "missing.mp4",
+            ):
+                with self.assertRaises(ValueError):
+                    dataset_store.resolve_video_path("my/test_1", bad_path, home)
+
+    def test_video_http_endpoint_supports_range_requests(self):
+        payload = b"0123456789abcdef" * 4
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            root = home / "my" / "test_1"
+            (root / "meta").mkdir(parents=True)
+            (root / "meta" / "info.json").write_text(
+                json.dumps({"total_episodes": 1, "total_frames": 60, "fps": 30}),
+                encoding="utf-8",
+            )
+            rel = "observation.images.head/chunk-000/file-000.mp4"
+            vfile = root / "videos" / rel
+            vfile.parent.mkdir(parents=True)
+            vfile.write_bytes(payload)
+
+            previous = os.environ.get("HF_LEROBOT_HOME")
+            os.environ["HF_LEROBOT_HOME"] = str(home)
+            server = app.AppServer(("127.0.0.1", 0), app.Handler)
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            try:
+                base = f"http://127.0.0.1:{server.server_address[1]}/api/datasets/video"
+                url = f"{base}?repo_id=my/test_1&path={rel}"
+                with urllib.request.urlopen(url) as resp:
+                    self.assertEqual(resp.status, 200)
+                    self.assertEqual(resp.headers["Content-Type"], "video/mp4")
+                    self.assertEqual(resp.headers["Accept-Ranges"], "bytes")
+                    self.assertEqual(resp.read(), payload)
+
+                req = urllib.request.Request(url, headers={"Range": "bytes=4-13"})
+                with urllib.request.urlopen(req) as resp:
+                    self.assertEqual(resp.status, 206)
+                    self.assertEqual(resp.headers["Content-Range"], "bytes 4-13/64")
+                    self.assertEqual(resp.headers["Content-Length"], "10")
+                    self.assertEqual(resp.read(), b"456789abcd")
+
+                bad_range = urllib.request.Request(url, headers={"Range": "bytes=999-1000"})
+                with self.assertRaises(urllib.error.HTTPError) as ctx:
+                    urllib.request.urlopen(bad_range)
+                self.assertEqual(ctx.exception.code, 416)
+
+                with self.assertRaises(urllib.error.HTTPError) as ctx:
+                    urllib.request.urlopen(f"{base}?repo_id=my/test_1&path=../meta/info.json")
+                self.assertEqual(ctx.exception.code, 404)
+            finally:
+                server.shutdown()
+                server.server_close()
+                thread.join(timeout=2)
+                if previous is None:
+                    os.environ.pop("HF_LEROBOT_HOME", None)
+                else:
+                    os.environ["HF_LEROBOT_HOME"] = previous
+
+
+class RecordConfigTests(unittest.TestCase):
+    def test_dataset_create_kwargs_handles_modern_and_legacy_encoders(self):
+        robot = SimpleNamespace(name="onero_h1", cameras={"head": None, "left": None, "right": None})
+        modern_cfg = SimpleNamespace(
+            dataset=SimpleNamespace(
+                root=None,
+                video=True,
+                num_image_writer_processes=0,
+                num_image_writer_threads_per_camera=4,
+                video_encoding_batch_size=1,
+                rgb_encoder="rgb_enc",
+                depth_encoder="depth_enc",
+                encoder_threads=None,
+                streaming_encoding=False,
+                encoder_queue_maxsize=30,
+            )
+        )
+        kwargs = session._dataset_create_kwargs(modern_cfg, robot, {"obs": {}})
+        self.assertEqual(kwargs["image_writer_threads"], 12)
+        self.assertEqual(kwargs["rgb_encoder"], "rgb_enc")
+        self.assertEqual(kwargs["depth_encoder"], "depth_enc")
+        self.assertNotIn("camera_encoder", kwargs)
+
+        legacy_cfg = SimpleNamespace(
+            dataset=SimpleNamespace(
+                root=None,
+                video=True,
+                num_image_writer_processes=0,
+                num_image_writer_threads_per_camera=4,
+                video_encoding_batch_size=1,
+                camera_encoder="cam_enc",
+                encoder_threads=None,
+                streaming_encoding=False,
+                encoder_queue_maxsize=30,
+            )
+        )
+        legacy_kwargs = session._dataset_create_kwargs(legacy_cfg, robot, {"obs": {}})
+        self.assertEqual(legacy_kwargs["camera_encoder"], "cam_enc")
+        self.assertNotIn("rgb_encoder", legacy_kwargs)
+
+    @unittest.skipIf(
+        importlib.util.find_spec("draccus") is None or importlib.util.find_spec("lerobot") is None,
+        "requires official lerobot environment",
+    )
+    def test_record_config_parses_with_official_lerobot(self):
+        from lerobot.datasets import LeRobotDataset
+
+        task = 'Flatten: [cloth], "test"'
+        form = session.parse_record_form(
+            {"duration_s": 12, "task": task, "repo_id": "xrrobot/fold", "fps": 20}
+        )
+        cfg = session._record_config(form)
+        self.assertTrue(cfg.dataset.repo_id.startswith("xrrobot/fold_"))
+        self.assertEqual(cfg.dataset.single_task, task)
+        self.assertEqual(cfg.dataset.fps, 20)
+        self.assertEqual(cfg.dataset.episode_time_s, 12)
+        self.assertEqual(cfg.dataset.num_episodes, 1)
+        self.assertFalse(cfg.dataset.push_to_hub)
+        self.assertFalse(cfg.robot.auto_start_arm_node)
+
+        robot = SimpleNamespace(name="onero_h1", cameras={"head": None, "left": None, "right": None})
+        kwargs = session._dataset_create_kwargs(cfg, robot, {})
+        sig = inspect.signature(LeRobotDataset.create)
+        for key in kwargs:
+            self.assertIn(key, sig.parameters)
+
+
+class LeaderArmKeeperTests(unittest.TestCase):
+    def test_keeper_reuses_live_launcher_restarts_on_exit_and_releases(self):
+        created = []
+
+        class FakeProc:
+            def __init__(self):
+                self.rc = None
+
+            def poll(self):
+                return self.rc
+
+        class FakeLauncher:
+            def __init__(self, executable, mode):
+                self.executable = executable
+                self.mode = mode
+                self.started = False
+                self.log_available = True
+                self.starts = 0
+                self.stops = 0
+                self.waited = []
+                self._process = None
+
+            def start(self):
+                self.starts += 1
+                self.started = True
+                self._process = FakeProc()
+                return True
+
+            def wait_for_log_markers(self, markers, start_offset, timeout_s):
+                self.waited.append((markers, start_offset, timeout_s))
+                return True
+
+            def stop(self):
+                self.stops += 1
+                self.started = False
+                if self._process is not None:
+                    self._process.rc = 0
+
+        def factory(executable, mode):
+            launcher = FakeLauncher(executable, mode)
+            created.append(launcher)
+            return launcher
+
+        keeper = session.LeaderArmKeeper(launcher_factory=factory, ready_timeout_s=1.0)
+        self.assertFalse(keeper.is_alive())
+        self.assertTrue(keeper.ensure_running("arm_record_node", "teleop"))
+        self.assertTrue(keeper.is_alive())
+        self.assertEqual(len(created), 1)
+        self.assertEqual(created[0].waited[0][0], ("Ready to Run...",))
+
+        self.assertTrue(keeper.ensure_running("arm_record_node", "teleop"))
+        self.assertEqual(len(created), 1)
+        self.assertEqual(created[0].starts, 1)
+
+        created[0]._process.rc = 1
+        self.assertFalse(keeper.is_alive())
+        self.assertTrue(keeper.ensure_running("arm_record_node", "teleop"))
+        self.assertEqual(len(created), 2)
+        self.assertTrue(keeper.is_alive())
+
+        self.assertTrue(keeper.release())
+        self.assertEqual(created[1].stops, 1)
+        self.assertFalse(keeper.is_alive())
+        self.assertFalse(keeper.release())
+
+    def test_session_release_leader_requires_idle_and_updates_status(self):
+        class FakeLauncher:
+            def __init__(self):
+                self.started = False
+                self.log_available = False
+                self._process = None
+                self.stops = 0
+
+            def start(self):
+                self.started = True
+                self._process = SimpleNamespace(poll=lambda: None)
+                return True
+
+            def stop(self):
+                self.stops += 1
+                self.started = False
+                self._process = SimpleNamespace(poll=lambda: 0)
+
+        launcher = FakeLauncher()
+        keeper = session.LeaderArmKeeper(launcher_factory=lambda exe, mode: launcher)
+        keeper.ensure_running()
+
+        started = threading.Event()
+        release_evt = threading.Event()
+
+        def runner(form, events, report):
+            report(phase="recording")
+            started.set()
+            release_evt.wait(2)
+
+        desk = session.Session(record_runner=runner, leader_keeper=keeper)
+        self.assertTrue(desk.status()["leader_hold"])
+        form = session.parse_record_form({"duration_s": 30, "task": "pick cup"})
+        desk.start_record(form)
+        self.assertTrue(started.wait(2))
+        with self.assertRaises(session.SessionBusy):
+            desk.release_leader()
+        release_evt.set()
+        desk.stop_record(timeout=2)
+
+        status = desk.release_leader()
+        self.assertFalse(status["leader_hold"])
+        self.assertEqual(status["notice"], "已释放示教臂")
+        self.assertEqual(launcher.stops, 1)
+
+        status_again = desk.release_leader()
+        self.assertFalse(status_again["leader_hold"])
+        self.assertEqual(status_again["notice"], "示教臂当前未运行")
 
 
 if __name__ == "__main__":

@@ -1,0 +1,114 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag, e.g. v0.1.0"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Run unit tests
+        run: python3 -m unittest -v test_session.py
+
+  release:
+    needs: test
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Resolve tag
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            TAG="${{ inputs.tag }}"
+          else
+            TAG="${{ github.ref_name }}"
+          fi
+
+          if [[ ! "$TAG" =~ ^v[^[:space:]]+$ ]]; then
+            echo "::error::Invalid release tag '$TAG' (expected v*, e.g. v0.1.0)"
+            exit 1
+          fi
+
+          IS_PRERELEASE="false"
+          if [[ "$TAG" == *-* ]]; then
+            IS_PRERELEASE="true"
+          fi
+
+          echo "RELEASE_TAG=$TAG" >> "$GITHUB_ENV"
+          echo "IS_PRERELEASE=$IS_PRERELEASE" >> "$GITHUB_ENV"
+
+      - name: Package release archives
+        shell: bash
+        run: |
+          set -euo pipefail
+          STAGE="stage/xr-onerobot-lerobot"
+          mkdir -p "$STAGE" dist
+          cp -r \
+            .gitignore \
+            README.md \
+            app.py \
+            cameras.py \
+            dataset_store.py \
+            head_control.py \
+            session.py \
+            start-page.sh \
+            static \
+            test_session.py \
+            "示教.desktop" \
+            "$STAGE/"
+          chmod +x "$STAGE/start-page.sh"
+
+          TAR_PATH="dist/xr-onerobot-lerobot-${RELEASE_TAG}.tar.gz"
+          ZIP_PATH="dist/xr-onerobot-lerobot-${RELEASE_TAG}.zip"
+          tar -C stage -czf "$TAR_PATH" xr-onerobot-lerobot
+          (cd stage && zip -rq "../${ZIP_PATH}" xr-onerobot-lerobot)
+          (cd dist && sha256sum *.tar.gz *.zip > SHA256SUMS.txt)
+          ls -lh dist/
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            gh release upload "$RELEASE_TAG" dist/* --clobber
+          else
+            ARGS=(
+              "$RELEASE_TAG"
+              dist/*
+              --title "$RELEASE_TAG"
+              --generate-notes
+            )
+            if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+              ARGS+=(--target "${{ github.sha }}")
+            fi
+            if [ "$IS_PRERELEASE" = "true" ]; then
+              ARGS+=(--prerelease)
+            fi
+            gh release create "${ARGS[@]}"
+          fi

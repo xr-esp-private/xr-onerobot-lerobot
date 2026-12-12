@@ -30,6 +30,7 @@ _ROBOT_ARGS = [
     "--robot.id=h1",
     "--robot.use_cameras=true",
     '--robot.camera_names=["head","left","right"]',
+    "--robot.auto_start_arm_node=false",
     "--teleop.type=onero_h1_ros_joint",
     "--teleop.id=exo",
     "--teleop.left_arm_topic=/left/joint_states",
@@ -92,10 +93,76 @@ def discard_unsaved(root: Path, repo_id: str) -> None:
     shutil.rmtree(resolved)
 
 
+def _default_arm_launcher(executable: str, mode: str):
+    from onero_h1_lerobot.arm_node import ArmNodeLauncher, resolve_remaps
+
+    return ArmNodeLauncher(executable=executable, remaps=resolve_remaps(mode))
+
+
+class LeaderArmKeeper:
+    """Keep official ``arm_record_node`` alive across episodes so the leader arm
+    stays in gravity compensation instead of dropping on every disconnect/restart.
+    """
+
+    def __init__(self, launcher_factory=None, ready_timeout_s: float = 5.0):
+        self._lock = threading.RLock()
+        self._launcher_factory = launcher_factory or _default_arm_launcher
+        self._ready_timeout_s = ready_timeout_s
+        self._launcher = None
+
+    def is_alive(self) -> bool:
+        with self._lock:
+            if self._launcher is None:
+                return False
+            proc = getattr(self._launcher, "_process", None)
+            if proc is not None:
+                return proc.poll() is None
+            started = bool(getattr(self._launcher, "started", False))
+            if not started:
+                return False
+            if hasattr(self._launcher, "is_running"):
+                return bool(self._launcher.is_running())
+            return True
+
+    def ensure_running(self, executable: str = "arm_record_node", mode: str = "teleop") -> bool:
+        with self._lock:
+            if self.is_alive():
+                logger.info("复用常驻主臂程序，保持重力补偿不重启")
+                return True
+            self._launcher = None
+            launcher = self._launcher_factory(executable, mode)
+            if not launcher.start():
+                return False
+            if getattr(launcher, "log_available", False) and hasattr(launcher, "wait_for_log_markers"):
+                launcher.wait_for_log_markers(("Ready to Run...",), 0, self._ready_timeout_s)
+            self._launcher = launcher
+            return True
+
+    def release(self) -> bool:
+        with self._lock:
+            if self._launcher is None:
+                return False
+            launcher = self._launcher
+            self._launcher = None
+            launcher.stop()
+            return True
+
+
 class Session:
-    def __init__(self, teleop_runner=None, record_runner=None):
-        self._teleop_runner = teleop_runner or run_teleop
-        self._record_runner = record_runner or run_record
+    def __init__(self, teleop_runner=None, record_runner=None, leader_keeper: LeaderArmKeeper | None = None):
+        self._leader_keeper = leader_keeper or LeaderArmKeeper()
+        if teleop_runner is None:
+            self._teleop_runner = lambda events, report: run_teleop(
+                events, report, leader_keeper=self._leader_keeper
+            )
+        else:
+            self._teleop_runner = teleop_runner
+        if record_runner is None:
+            self._record_runner = lambda form, events, report: run_record(
+                form, events, report, leader_keeper=self._leader_keeper
+            )
+        else:
+            self._record_runner = record_runner
         self._lock = threading.RLock()
         self._events = {"exit_early": False, "rerecord_episode": False, "stop_recording": False}
         self._done = threading.Event()
@@ -135,6 +202,7 @@ class Session:
                 "task": self.task,
                 "repo_id": self.repo_id,
                 "fps": self.fps,
+                "leader_hold": self._leader_keeper.is_alive(),
             }
 
     def report(self, **fields) -> None:
@@ -172,6 +240,20 @@ class Session:
         with self._lock:
             self._events["exit_early"] = True
             self._events["stop_recording"] = True
+
+    def release_leader(self) -> dict:
+        with self._lock:
+            self._ensure_idle()
+            released = self._leader_keeper.release()
+            self.error = ""
+            self.notice = "已释放示教臂" if released else "示教臂当前未运行"
+            return self.status()
+
+    def close(self) -> None:
+        try:
+            self._leader_keeper.release()
+        except Exception:
+            logger.exception("释放常驻主臂程序失败")
 
     def wait(self) -> None:
         thread = self._thread
@@ -240,7 +322,7 @@ class Session:
             done.set()
 
 
-def run_teleop(events: dict, report) -> None:
+def run_teleop(events: dict, report, leader_keeper: LeaderArmKeeper | None = None) -> None:
     cfg = _teleop_config()
     from lerobot.processor import make_default_processors
     from lerobot.robots import make_robot_from_config
@@ -253,6 +335,8 @@ def run_teleop(events: dict, report) -> None:
     teleop_on = robot_on = False
     try:
         report(phase="connecting")
+        if leader_keeper is not None:
+            leader_keeper.ensure_running(cfg.robot.arm_node_executable, cfg.robot.arm_node_mode)
         teleop.connect()
         teleop_on = True
         robot.connect()
@@ -280,7 +364,7 @@ def run_teleop(events: dict, report) -> None:
         _disconnect(teleop if teleop_on else None, robot if robot_on else None)
 
 
-def run_record(form: RecordForm, events: dict, report) -> None:
+def run_record(form: RecordForm, events: dict, report, leader_keeper: LeaderArmKeeper | None = None) -> None:
     cfg = _record_config(form)
     from lerobot.datasets import (
         LeRobotDataset,
@@ -311,21 +395,10 @@ def run_record(form: RecordForm, events: dict, report) -> None:
             use_videos=cfg.dataset.video,
         ),
     )
-    cameras = getattr(robot, "cameras", {}) or {}
     dataset = LeRobotDataset.create(
         repo_id,
         cfg.dataset.fps,
-        root=cfg.dataset.root,
-        robot_type=robot.name,
-        features=features,
-        use_videos=cfg.dataset.video,
-        image_writer_processes=cfg.dataset.num_image_writer_processes,
-        image_writer_threads=cfg.dataset.num_image_writer_threads_per_camera * len(cameras),
-        batch_encoding_size=cfg.dataset.video_encoding_batch_size,
-        camera_encoder=cfg.dataset.camera_encoder,
-        encoder_threads=cfg.dataset.encoder_threads,
-        streaming_encoding=cfg.dataset.streaming_encoding,
-        encoder_queue_maxsize=cfg.dataset.encoder_queue_maxsize,
+        **_dataset_create_kwargs(cfg, robot, features),
     )
     root = Path(dataset.root)
     report(dataset_id=repo_id, dataset_root=str(root))
@@ -333,6 +406,8 @@ def run_record(form: RecordForm, events: dict, report) -> None:
     robot_on = teleop_on = False
     try:
         report(phase="connecting")
+        if leader_keeper is not None:
+            leader_keeper.ensure_running(cfg.robot.arm_node_executable, cfg.robot.arm_node_mode)
         robot.connect()
         robot_on = True
         teleop.connect()
@@ -394,7 +469,32 @@ def _teleop_config():
     from lerobot.scripts.lerobot_teleoperate import TeleoperateConfig
 
     _ensure_plugins()
-    return draccus.parse(config_class=TeleoperateConfig, args=_official_args("lerobot-teleoperate"))
+    cfg = draccus.parse(config_class=TeleoperateConfig, args=_official_args("lerobot-teleoperate"))
+    cfg.robot.auto_start_arm_node = False
+    return cfg
+
+
+def _dataset_create_kwargs(cfg, robot, features: dict) -> dict:
+    cameras = getattr(robot, "cameras", {}) or {}
+    kwargs = {
+        "root": cfg.dataset.root,
+        "robot_type": robot.name,
+        "features": features,
+        "use_videos": cfg.dataset.video,
+        "image_writer_processes": cfg.dataset.num_image_writer_processes,
+        "image_writer_threads": cfg.dataset.num_image_writer_threads_per_camera * len(cameras),
+        "batch_encoding_size": cfg.dataset.video_encoding_batch_size,
+        "encoder_threads": cfg.dataset.encoder_threads,
+        "streaming_encoding": cfg.dataset.streaming_encoding,
+        "encoder_queue_maxsize": cfg.dataset.encoder_queue_maxsize,
+    }
+    if hasattr(cfg.dataset, "rgb_encoder"):
+        kwargs["rgb_encoder"] = cfg.dataset.rgb_encoder
+    if hasattr(cfg.dataset, "depth_encoder"):
+        kwargs["depth_encoder"] = cfg.dataset.depth_encoder
+    if "rgb_encoder" not in kwargs and "depth_encoder" not in kwargs and hasattr(cfg.dataset, "camera_encoder"):
+        kwargs["camera_encoder"] = cfg.dataset.camera_encoder
+    return kwargs
 
 
 def _record_config(form: RecordForm):
@@ -402,7 +502,21 @@ def _record_config(form: RecordForm):
     from lerobot.scripts.lerobot_record import RecordConfig
 
     _ensure_plugins()
-    cfg = draccus.parse(config_class=RecordConfig, args=_official_args("lerobot-record"))
+    args = [
+        *_official_args("lerobot-record"),
+        f"--dataset.repo_id={form.repo_id}",
+        "--dataset.single_task=task",
+        f"--dataset.fps={form.fps}",
+        f"--dataset.episode_time_s={form.duration_s}",
+        "--dataset.num_episodes=1",
+        "--dataset.reset_time_s=0",
+        "--dataset.push_to_hub=false",
+        "--dataset.video=true",
+        "--play_sounds=false",
+        "--display_data=false",
+    ]
+    cfg = draccus.parse(config_class=RecordConfig, args=args)
+    cfg.robot.auto_start_arm_node = False
     cfg.dataset.repo_id = form.repo_id
     cfg.dataset.single_task = form.task
     cfg.dataset.fps = form.fps

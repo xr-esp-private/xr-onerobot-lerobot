@@ -13,6 +13,7 @@ import socket
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from urllib.parse import parse_qs, urlsplit
 
 import dataset_store
 from cameras import ARM_KEYS, NAMES, CameraHub
@@ -35,7 +36,8 @@ class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.0"
 
     def do_GET(self) -> None:
-        path = self.path.split("?", 1)[0]
+        parsed = urlsplit(self.path)
+        path = parsed.path
         if path in ("/", "/index.html"):
             self._send_bytes(200, INDEX.read_bytes(), "text/html; charset=utf-8")
             return
@@ -44,6 +46,17 @@ class Handler(BaseHTTPRequestHandler):
             return
         if path == "/api/datasets":
             self._send_json(200, {"datasets": dataset_store.list_datasets()})
+            return
+        if path == "/api/datasets/video":
+            params = parse_qs(parsed.query)
+            repo_id = (params.get("repo_id") or [""])[0]
+            rel_path = (params.get("path") or [""])[0]
+            try:
+                video_path = dataset_store.resolve_video_path(repo_id, rel_path)
+            except ValueError as exc:
+                self._send_json(404, {"ok": False, "error": str(exc)})
+                return
+            self._send_video(video_path)
             return
         marker = "/stream.mjpeg"
         prefix = "/api/cameras/"
@@ -67,6 +80,8 @@ class Handler(BaseHTTPRequestHandler):
                 self._send_json(200, {"ok": True, **SESSION.start_record(form)})
             elif path == "/api/record/stop":
                 self._send_json(200, {"ok": True, **SESSION.stop_record()})
+            elif path == "/api/leader/release":
+                self._send_json(200, {"ok": True, **SESSION.release_leader()})
             elif path == "/api/datasets/delete":
                 if _recording():
                     raise ValueError("正在录制，先结束再删除。")
@@ -157,11 +172,90 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
+    def _send_video(self, video_path: Path) -> None:
+        total = video_path.stat().st_size
+        range_header = self.headers.get("Range")
+        status = 200
+        start = 0
+        end = max(total - 1, 0)
+        if range_header:
+            try:
+                parsed_range = _parse_byte_range(range_header, total)
+            except ValueError:
+                self.send_response(416)
+                self.send_header("Content-Range", f"bytes */{total}")
+                self.send_header("Accept-Ranges", "bytes")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            if parsed_range is not None:
+                start, end = parsed_range
+                status = 206
+        length = 0 if total == 0 else (end - start + 1)
+        self.send_response(status)
+        self.send_header("Content-Type", "video/mp4")
+        self.send_header("Accept-Ranges", "bytes")
+        self.send_header("Content-Length", str(length))
+        self.send_header("Cache-Control", "no-store")
+        if status == 206:
+            self.send_header("Content-Range", f"bytes {start}-{end}/{total}")
+        self.end_headers()
+        if length <= 0:
+            return
+        try:
+            with video_path.open("rb") as fh:
+                fh.seek(start)
+                remaining = length
+                while remaining > 0:
+                    chunk = fh.read(min(262144, remaining))
+                    if not chunk:
+                        break
+                    self.wfile.write(chunk)
+                    remaining -= len(chunk)
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, TimeoutError):
+            return
+
     def log_message(self, fmt: str, *args) -> None:
         request = str(args[0]) if args else ""
-        if request.startswith("GET /api/cameras/") or request.startswith("GET /api/status"):
+        if (
+            request.startswith("GET /api/cameras/")
+            or request.startswith("GET /api/status")
+            or request.startswith("GET /api/datasets/video")
+        ):
             return
         logger.info("%s - %s", self.address_string(), fmt % args)
+
+
+def _parse_byte_range(header: str, total: int) -> tuple[int, int] | None:
+    text = header.strip()
+    if not text:
+        return None
+    if not text.lower().startswith("bytes=") or "," in text:
+        raise ValueError("不支持的字节范围。")
+    spec = text[6:].strip()
+    if "-" not in spec or total <= 0:
+        raise ValueError("不支持的字节范围。")
+    start_s, end_s = spec.split("-", 1)
+    if not start_s:
+        if not end_s.isdigit():
+            raise ValueError("不支持的字节范围。")
+        suffix = int(end_s)
+        if suffix <= 0:
+            raise ValueError("不支持的字节范围。")
+        return max(total - suffix, 0), total - 1
+    if not start_s.isdigit():
+        raise ValueError("不支持的字节范围。")
+    start = int(start_s)
+    if start >= total:
+        raise ValueError("字节范围越界。")
+    if not end_s:
+        return start, total - 1
+    if not end_s.isdigit():
+        raise ValueError("不支持的字节范围。")
+    end = min(int(end_s), total - 1)
+    if start > end:
+        raise ValueError("字节范围无效。")
+    return start, end
 
 
 def _recording() -> bool:
@@ -222,6 +316,8 @@ def main() -> None:
             SESSION.wait()
     finally:
         server.server_close()
+        if SESSION is not None:
+            SESSION.close()
         HEAD.close()
         HUB.close()
 

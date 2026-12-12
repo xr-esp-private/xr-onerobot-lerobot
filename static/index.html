@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>示教</title>
+  <title>小R科技录制示教工作台</title>
   <style>
     :root {
       --wall: #d7e0d8;
@@ -132,7 +132,81 @@
     .datasets ul { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 6px; min-height: 0; overflow: auto; }
     .datasets li { display: flex; justify-content: space-between; gap: 8px; align-items: center; background: var(--wall); padding: 6px 8px; }
     .datasets li span { overflow-wrap: anywhere; }
+    .datasets li .row-actions { display: flex; gap: 6px; flex: none; }
     .datasets button { padding: 6px 8px; flex: none; }
+    #player-dialog {
+      width: min(960px, calc(100vw - 32px));
+      max-height: calc(100vh - 32px);
+      padding: 14px 16px;
+      border: 1px solid var(--line);
+      background: var(--panel);
+      color: var(--ink);
+    }
+    #player-dialog::backdrop { background: rgba(16, 22, 20, 0.6); }
+    .player-head {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 12px;
+      margin-bottom: 10px;
+    }
+    .player-head h2 { margin: 0; font-size: 1rem; overflow-wrap: anywhere; }
+    .player-grid {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 8px;
+    }
+    .player-grid figure {
+      position: relative;
+      margin: 0;
+      background: var(--well);
+      aspect-ratio: 4 / 3;
+      max-height: 36vh;
+      overflow: hidden;
+    }
+    .player-grid figure.primary {
+      grid-column: 1 / -1;
+      max-height: 44vh;
+    }
+    .player-grid video {
+      width: 100%;
+      height: 100%;
+      display: block;
+      object-fit: contain;
+      background: var(--well);
+    }
+    .player-controls {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      margin-top: 10px;
+    }
+    .player-controls select {
+      padding: 5px 8px;
+      border: 1px solid var(--ink);
+      background: var(--panel);
+      font: inherit;
+    }
+    .player-controls input[type="range"] {
+      flex: 1 1 auto;
+      min-width: 0;
+      padding: 0;
+      border: 0;
+      background: transparent;
+    }
+    #player-time {
+      font-variant-numeric: tabular-nums;
+      white-space: nowrap;
+    }
+    #player-error {
+      margin: 6px 0 0;
+      min-height: 1.2em;
+      color: var(--danger);
+    }
+    @media (max-width: 680px) {
+      .player-grid { grid-template-columns: 1fr; }
+      .player-grid figure.primary { grid-column: auto; }
+    }
     .monitors {
       grid-column: 1;
       grid-row: 2;
@@ -175,15 +249,16 @@
   <div class="shell">
     <section class="rail">
       <h1>示教</h1>
-      <p class="lead">三路画面可以一直看。只遥操不会写数据集。录制前先填时长，开始后不能改。到了设定时长会自动保存；想提前结束，点结束并保存。</p>
+      <p class="lead">三路画面可以一直看。只遥操不会写数据集。录完后示教臂会保持重力补偿不卸力，下一段直接进遥操姿态；收工时再点「释放示教臂」。</p>
       <p id="phase" data-phase="idle">空闲</p>
       <p id="clock" class="fine" hidden></p>
       <div class="actions">
         <button type="button" id="teleop">进入遥操</button>
+        <button type="button" id="release-leader" disabled>释放示教臂</button>
       </div>
       <form id="record-form">
         <label>录制时长（秒）
-          <input id="duration" name="duration_s" type="number" min="1" max="3600" step="1" value="30" required>
+          <input id="duration" name="duration_s" type="number" min="1" max="3600" step="1" value="300" required>
         </label>
         <label>任务描述
           <input id="task" name="task" type="text" maxlength="300" value="Flatten and fold the cloth precisely, then stack them properly." required>
@@ -250,6 +325,28 @@
     </div>
     </div>
   </div>
+  <dialog id="player-dialog" aria-label="录制回放">
+    <div class="player-head">
+      <div>
+        <h2 id="player-title">录制回放</h2>
+        <p class="fine" id="player-meta"></p>
+      </div>
+      <button type="button" id="player-close">关闭</button>
+    </div>
+    <div class="player-grid" id="player-grid"></div>
+    <div class="player-controls">
+      <button type="button" class="solid" id="player-toggle">播放</button>
+      <select id="player-speed" aria-label="倍速">
+        <option value="0.5">0.5x</option>
+        <option value="1" selected>1x</option>
+        <option value="1.5">1.5x</option>
+        <option value="2">2x</option>
+      </select>
+      <input type="range" id="player-scrub" min="0" max="1000" value="0" aria-label="播放进度">
+      <span class="fine" id="player-time">00:00 / 00:00</span>
+    </div>
+    <p class="fine" id="player-error" role="status"></p>
+  </dialog>
   <script>
     const names = ["head", "left", "right"];
     const armKeys = ["leader_left", "leader_right", "robot_left", "robot_right"];
@@ -265,6 +362,7 @@
     const alertEl = document.getElementById("alert");
     const resultEl = document.getElementById("result");
     const teleopBtn = document.getElementById("teleop");
+    const releaseLeaderBtn = document.getElementById("release-leader");
     const startBtn = document.getElementById("start");
     const stopBtn = document.getElementById("stop");
     const form = document.getElementById("record-form");
@@ -274,10 +372,27 @@
     const headMsg = document.getElementById("head-msg");
     const headStepBtns = [...document.querySelectorAll(".head-step")];
     const headCenterBtn = document.getElementById("head-center");
+    const playerDialog = document.getElementById("player-dialog");
+    const playerTitle = document.getElementById("player-title");
+    const playerMeta = document.getElementById("player-meta");
+    const playerGrid = document.getElementById("player-grid");
+    const playerCloseBtn = document.getElementById("player-close");
+    const playerToggleBtn = document.getElementById("player-toggle");
+    const playerSpeed = document.getElementById("player-speed");
+    const playerScrub = document.getElementById("player-scrub");
+    const playerTime = document.getElementById("player-time");
+    const playerError = document.getElementById("player-error");
     let posted = false;
     let localError = "";
     let headLocalError = "";
     let spokenId = "";
+    let lastDatasets = [];
+    let datasetRenderSig = "";
+    let streamsActive = false;
+    const streamControllers = new Map();
+    const streamTimers = new Map();
+    let playerVideos = [];
+    let scrubbing = false;
 
     function formBody() {
       return {
@@ -340,6 +455,9 @@
       const teleopActive = state.mode === "teleop" && (phase === "teleop" || phase === "connecting");
       teleopBtn.disabled = posted || (busy && !teleopActive);
       teleopBtn.textContent = teleopActive ? "退出遥操" : "进入遥操";
+      const leaderHold = !!state.leader_hold;
+      releaseLeaderBtn.disabled = posted || busy || !leaderHold;
+      releaseLeaderBtn.textContent = leaderHold ? "释放示教臂（保活中）" : "释放示教臂";
       if (phase === "recording" || phase === "saving" || state.saved) {
         clockEl.hidden = false;
         clockEl.textContent = "已录 " + state.elapsed_s + " 秒 / 设定 " + state.duration_s + " 秒";
@@ -358,6 +476,7 @@
       }
       paintJoints(state.joints);
       paintHead(state.head);
+      renderDatasets(lastDatasets);
       if (phase === "recording") spokenId = "";
       if (state.announce === "timeout") speakTimeout(state.dataset_id);
       const cameras = state.cameras && state.cameras.streams || {};
@@ -450,31 +569,61 @@
       window.speechSynthesis.speak(utter);
     }
 
+    function datasetRowLabel(row) {
+      let text = row.repo_id;
+      if (row.episodes != null) text += "　" + row.episodes + " 段";
+      if (row.duration_s != null) text += " · " + row.duration_s + "s";
+      return text;
+    }
+
+    function renderDatasets(rows) {
+      const phase = phaseEl.dataset.phase || "idle";
+      const mode = phaseEl.dataset.mode || "";
+      const busy = phase !== "idle";
+      const recording = mode === "record" && busy;
+      const sig = JSON.stringify(
+        rows.map((row) => [row.repo_id, row.episodes, row.duration_s, (row.videos || []).length])
+      ) + "|" + busy + "|" + recording;
+      if (sig === datasetRenderSig) return;
+      datasetRenderSig = sig;
+      datasetList.replaceChildren();
+      if (!rows.length) {
+        const empty = document.createElement("li");
+        empty.textContent = "还没有录制数据";
+        datasetList.append(empty);
+        return;
+      }
+      for (const row of rows) {
+        const li = document.createElement("li");
+        const text = document.createElement("span");
+        text.textContent = datasetRowLabel(row);
+        const actions = document.createElement("div");
+        actions.className = "row-actions";
+        if (row.videos && row.videos.length) {
+          const playBtn = document.createElement("button");
+          playBtn.type = "button";
+          playBtn.textContent = "回放";
+          playBtn.disabled = busy;
+          playBtn.addEventListener("click", () => openPlayer(row));
+          actions.append(playBtn);
+        }
+        const delBtn = document.createElement("button");
+        delBtn.type = "button";
+        delBtn.textContent = "删除";
+        delBtn.disabled = recording;
+        delBtn.addEventListener("click", () => removeDataset(row.repo_id));
+        actions.append(delBtn);
+        li.append(text, actions);
+        datasetList.append(li);
+      }
+    }
+
     async function loadDatasets() {
       try {
         const response = await fetch("/api/datasets");
         const payload = await response.json();
-        const recording = phaseEl.dataset.mode === "record" && phaseEl.dataset.phase !== "idle";
-        const rows = payload.datasets || [];
-        datasetList.replaceChildren();
-        if (!rows.length) {
-          const empty = document.createElement("li");
-          empty.textContent = "还没有录制数据";
-          datasetList.append(empty);
-          return;
-        }
-        for (const row of rows) {
-          const li = document.createElement("li");
-          const text = document.createElement("span");
-          text.textContent = row.repo_id + (row.episodes == null ? "" : "　" + row.episodes + " 段");
-          const button = document.createElement("button");
-          button.type = "button";
-          button.textContent = "删除";
-          button.disabled = recording;
-          button.addEventListener("click", () => removeDataset(row.repo_id));
-          li.append(text, button);
-          datasetList.append(li);
-        }
+        lastDatasets = payload.datasets || [];
+        renderDatasets(lastDatasets);
       } catch (error) {
         return;
       }
@@ -509,6 +658,10 @@
       const leaving = teleopBtn.textContent === "退出遥操";
       post(leaving ? "/api/teleop/stop" : "/api/teleop/start");
     });
+    releaseLeaderBtn.addEventListener("click", () => {
+      if (!window.confirm("释放示教臂后会关闭重力补偿，请先用手扶住示教臂，确定释放吗？")) return;
+      post("/api/leader/release");
+    });
     form.addEventListener("submit", (event) => {
       event.preventDefault();
       unlockSpeech();
@@ -524,28 +677,338 @@
       });
     }
     headCenterBtn.addEventListener("click", () => postHead("/api/head/center"));
-    for (const name of names) {
+
+    const MJPEG_FRAME_LIMIT = 4 * 1024 * 1024;
+    const MJPEG_HEADER_LIMIT = 512;
+
+    async function readMjpeg(body, onFrame) {
+      const reader = body.getReader();
+      let chunk = new Uint8Array(0);
+      let offset = 0;
+      const decoder = new TextDecoder();
+      async function refill() {
+        while (offset === chunk.length) {
+          const next = await reader.read();
+          if (next.done) return false;
+          chunk = next.value;
+          offset = 0;
+        }
+        return true;
+      }
+      try {
+        while (await refill()) {
+          while (chunk[offset] === 13 || chunk[offset] === 10) {
+            offset += 1;
+            if (!(await refill())) return;
+          }
+          const header = [];
+          while (true) {
+            if (!(await refill())) return;
+            header.push(chunk[offset++]);
+            if (header.length > MJPEG_HEADER_LIMIT) throw new Error("相机流帧头过长");
+            const n = header.length;
+            if (
+              n >= 4 &&
+              header[n - 4] === 13 &&
+              header[n - 3] === 10 &&
+              header[n - 2] === 13 &&
+              header[n - 1] === 10
+            ) {
+              break;
+            }
+          }
+          const lines = decoder.decode(Uint8Array.from(header)).trim().split("\r\n");
+          const sizes = lines.slice(1).filter((line) => /^content-length:/i.test(line));
+          const match = sizes.length === 1 && /^content-length:\s*(\d+)$/i.exec(sizes[0]);
+          const size = match ? Number(match[1]) : 0;
+          if (lines[0] !== "--frame" || size < 2 || size > MJPEG_FRAME_LIMIT) {
+            throw new Error("相机流帧头无效");
+          }
+          const jpeg = new Uint8Array(size);
+          for (let copied = 0; copied < size;) {
+            if (!(await refill())) throw new Error("相机流在一帧中断开");
+            const count = Math.min(size - copied, chunk.length - offset);
+            jpeg.set(chunk.subarray(offset, offset + count), copied);
+            copied += count;
+            offset += count;
+          }
+          if (jpeg[0] !== 255 || jpeg[1] !== 216) throw new Error("相机流不是 JPEG");
+          onFrame(jpeg);
+        }
+      } finally {
+        await reader.cancel().catch(() => {});
+        reader.releaseLock();
+      }
+    }
+
+    async function drawJpegOnCanvas(canvas, ctx, jpeg) {
+      const blob = new Blob([jpeg], { type: "image/jpeg" });
+      if (typeof createImageBitmap === "function") {
+        const bitmap = await createImageBitmap(blob);
+        try {
+          if (canvas.width !== bitmap.width || canvas.height !== bitmap.height) {
+            canvas.width = bitmap.width;
+            canvas.height = bitmap.height;
+          }
+          ctx.drawImage(bitmap, 0, 0);
+        } finally {
+          bitmap.close();
+        }
+        return;
+      }
+      const url = URL.createObjectURL(blob);
+      try {
+        await new Promise((resolve, reject) => {
+          const img = new Image();
+          img.onload = () => {
+            if (img.naturalWidth && (canvas.width !== img.naturalWidth || canvas.height !== img.naturalHeight)) {
+              canvas.width = img.naturalWidth;
+              canvas.height = img.naturalHeight;
+            }
+            ctx.drawImage(img, 0, 0);
+            resolve();
+          };
+          img.onerror = reject;
+          img.src = url;
+        });
+      } finally {
+        URL.revokeObjectURL(url);
+      }
+    }
+
+    function runCameraStream(name) {
       const canvas = document.getElementById("cam-" + name);
       const ctx = canvas.getContext("2d");
-      const src = new Image();
-      let retry = 0;
-      src.addEventListener("load", () => {
-        if (!src.naturalWidth) return;
-        if (canvas.width !== src.naturalWidth || canvas.height !== src.naturalHeight) {
-          canvas.width = src.naturalWidth;
-          canvas.height = src.naturalHeight;
+      let pending = null;
+      let drawing = false;
+
+      async function flushFrames() {
+        if (drawing) return;
+        drawing = true;
+        try {
+          while (pending && streamsActive) {
+            const frame = pending;
+            pending = null;
+            await drawJpegOnCanvas(canvas, ctx, frame).catch(() => {});
+          }
+        } finally {
+          drawing = false;
         }
-        ctx.drawImage(src, 0, 0);
-      });
-      function openStream() {
-        src.src = "/api/cameras/" + name + "/stream.mjpeg?t=" + Date.now();
       }
-      src.addEventListener("error", () => {
-        window.clearTimeout(retry);
-        retry = window.setTimeout(openStream, 400);
-      });
-      openStream();
+
+      async function connect() {
+        if (!streamsActive) return;
+        const controller = new AbortController();
+        streamControllers.set(name, controller);
+        try {
+          const response = await fetch("/api/cameras/" + name + "/stream.mjpeg?t=" + Date.now(), {
+            signal: controller.signal,
+            cache: "no-store"
+          });
+          if (!response.ok || !response.body) throw new Error("stream unavailable");
+          await readMjpeg(response.body, (jpeg) => {
+            pending = jpeg;
+            flushFrames();
+          });
+        } catch (error) {
+          if (controller.signal.aborted || !streamsActive) return;
+        } finally {
+          if (streamControllers.get(name) === controller) streamControllers.delete(name);
+          if (streamsActive && !controller.signal.aborted) {
+            const timer = window.setTimeout(connect, 500);
+            streamTimers.set(name, timer);
+          }
+        }
+      }
+
+      connect();
     }
+
+    function startCameraStreams() {
+      if (streamsActive) return;
+      streamsActive = true;
+      for (const name of names) runCameraStream(name);
+    }
+
+    function stopCameraStreams() {
+      streamsActive = false;
+      for (const timer of streamTimers.values()) window.clearTimeout(timer);
+      streamTimers.clear();
+      for (const controller of streamControllers.values()) controller.abort();
+      streamControllers.clear();
+    }
+
+    function formatTime(seconds) {
+      if (!Number.isFinite(seconds) || seconds < 0) return "00:00";
+      const total = Math.floor(seconds);
+      const mins = String(Math.floor(total / 60)).padStart(2, "0");
+      const secs = String(total % 60).padStart(2, "0");
+      return mins + ":" + secs;
+    }
+
+    function updatePlayerProgress() {
+      const primary = playerVideos[0];
+      if (!primary) return;
+      const dur = Number.isFinite(primary.duration) && primary.duration > 0 ? primary.duration : 0;
+      const cur = Number.isFinite(primary.currentTime) ? primary.currentTime : 0;
+      playerTime.textContent = formatTime(cur) + " / " + formatTime(dur);
+      if (!scrubbing) {
+        playerScrub.value = dur > 0 ? String(Math.round((cur / dur) * 1000)) : "0";
+      }
+      playerToggleBtn.textContent = primary.paused ? "播放" : "暂停";
+    }
+
+    function syncVideosTo(targetTime) {
+      for (const video of playerVideos) {
+        try {
+          video.currentTime = targetTime;
+        } catch (error) {
+          // Ignore seek errors before metadata is ready.
+        }
+      }
+    }
+
+    function openPlayer(row) {
+      const videos = row.videos || [];
+      if (!videos.length) return;
+      stopCameraStreams();
+      cleanupPlayerVideos();
+      playerError.textContent = "";
+      playerTitle.textContent = row.repo_id;
+      const metaParts = [];
+      if (row.episodes != null) metaParts.push(row.episodes + " 段");
+      if (row.duration_s != null) metaParts.push(row.duration_s + " 秒");
+      if (row.fps != null) metaParts.push(row.fps + " fps");
+      playerMeta.textContent = metaParts.join(" · ");
+      playerSpeed.value = "1";
+      playerScrub.value = "0";
+      playerTime.textContent = "00:00 / 00:00";
+      playerToggleBtn.textContent = "播放";
+
+      videos.forEach((item, index) => {
+        const fig = document.createElement("figure");
+        if (index === 0 && videos.length >= 3) fig.className = "primary";
+        const video = document.createElement("video");
+        video.playsInline = true;
+        video.muted = true;
+        video.preload = "metadata";
+        video.src =
+          "/api/datasets/video?repo_id=" +
+          encodeURIComponent(row.repo_id) +
+          "&path=" +
+          encodeURIComponent(item.path);
+        video.addEventListener("error", () => {
+          playerError.textContent =
+            "当前浏览器无法解码该视频（AV1 MP4），建议用最新版 Chrome/Edge，或到目录 " +
+            row.root +
+            " 查看。";
+        });
+        const cap = document.createElement("figcaption");
+        cap.textContent = item.label || item.camera;
+        fig.append(video, cap);
+        playerGrid.append(fig);
+        playerVideos.push(video);
+      });
+
+      const primary = playerVideos[0];
+      primary.addEventListener("loadedmetadata", updatePlayerProgress);
+      primary.addEventListener("timeupdate", () => {
+        updatePlayerProgress();
+        if (!primary.paused) {
+          for (let i = 1; i < playerVideos.length; i += 1) {
+            const other = playerVideos[i];
+            if (Math.abs(other.currentTime - primary.currentTime) > 0.2) {
+              try {
+                other.currentTime = primary.currentTime;
+              } catch (error) {
+                // Ignore if not seekable yet.
+              }
+            }
+          }
+        }
+      });
+      primary.addEventListener("play", () => {
+        playerToggleBtn.textContent = "暂停";
+      });
+      primary.addEventListener("pause", () => {
+        playerToggleBtn.textContent = "播放";
+      });
+      primary.addEventListener("ended", () => {
+        playerVideos.forEach((v) => v.pause());
+        updatePlayerProgress();
+      });
+
+      playerDialog.showModal();
+    }
+
+    function cleanupPlayerVideos() {
+      for (const video of playerVideos) {
+        video.pause();
+        video.removeAttribute("src");
+        video.load();
+      }
+      playerVideos = [];
+      playerGrid.replaceChildren();
+    }
+
+    playerToggleBtn.addEventListener("click", async () => {
+      const primary = playerVideos[0];
+      if (!primary) return;
+      if (primary.paused) {
+        if (Number.isFinite(primary.duration) && primary.currentTime >= primary.duration - 0.05) {
+          syncVideosTo(0);
+        }
+        const rate = Number(playerSpeed.value) || 1;
+        await Promise.all(
+          playerVideos.map((v) => {
+            v.playbackRate = rate;
+            return v.play().catch(() => {});
+          })
+        );
+      } else {
+        playerVideos.forEach((v) => v.pause());
+      }
+      updatePlayerProgress();
+    });
+
+    playerSpeed.addEventListener("change", () => {
+      const rate = Number(playerSpeed.value) || 1;
+      playerVideos.forEach((v) => {
+        v.playbackRate = rate;
+      });
+    });
+
+    playerScrub.addEventListener("pointerdown", () => {
+      scrubbing = true;
+    });
+    playerScrub.addEventListener("pointerup", () => {
+      scrubbing = false;
+    });
+    playerScrub.addEventListener("input", () => {
+      const primary = playerVideos[0];
+      if (!primary || !Number.isFinite(primary.duration) || primary.duration <= 0) return;
+      const target = (Number(playerScrub.value) / 1000) * primary.duration;
+      syncVideosTo(target);
+      playerTime.textContent = formatTime(target) + " / " + formatTime(primary.duration);
+    });
+    playerScrub.addEventListener("change", () => {
+      scrubbing = false;
+      updatePlayerProgress();
+    });
+
+    playerCloseBtn.addEventListener("click", () => playerDialog.close());
+    playerDialog.addEventListener("click", (event) => {
+      if (event.target === playerDialog) playerDialog.close();
+    });
+    playerDialog.addEventListener("close", () => {
+      cleanupPlayerVideos();
+      startCameraStreams();
+    });
+
+    window.addEventListener("pagehide", stopCameraStreams);
+    window.addEventListener("beforeunload", stopCameraStreams);
+
+    startCameraStreams();
     refresh();
     loadDatasets();
     setInterval(refresh, 400);
