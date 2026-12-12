@@ -1,0 +1,464 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>示教</title>
+  <style>
+    :root {
+      --wall: #d7e0d8;
+      --ink: #17211c;
+      --panel: #f4f7f3;
+      --line: #b7c2b8;
+      --well: #101614;
+      --caption: #d5e0d6;
+      --signal: #0e6a42;
+      --amber: #8f5412;
+      --danger: #7c2e2a;
+    }
+    * { box-sizing: border-box; }
+    html, body { margin: 0; height: 100%; overflow: hidden; }
+    body {
+      background: var(--wall);
+      color: var(--ink);
+      font: 15px/1.35 "Segoe UI", "PingFang SC", "Noto Sans SC", "Microsoft YaHei", sans-serif;
+    }
+    button, input { font: inherit; color: inherit; }
+    button { cursor: pointer; }
+    button:disabled { cursor: default; }
+    button:focus-visible, input:focus-visible { outline: 2px solid var(--signal); outline-offset: 2px; }
+    .shell {
+      display: grid;
+      grid-template-columns: 20rem minmax(0, 1fr);
+      height: 100vh;
+      height: 100dvh;
+      overflow: hidden;
+    }
+    .rail {
+      min-height: 0;
+      padding: 14px 16px 12px;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      align-items: stretch;
+      overflow: hidden;
+    }
+    h1 { margin: 0; font-size: 1.45rem; font-weight: 650; letter-spacing: -0.03em; }
+    .lead, .fine { margin: 0; }
+    .lead { font-size: 0.86rem; }
+    .fine { color: #3d4a43; font-size: 0.78rem; }
+    #phase { margin: 0; font-size: 1.15rem; }
+    #phase[data-phase="saving"] { color: var(--amber); }
+    #phase[data-phase="recording"], #phase[data-phase="teleop"] { color: var(--signal); }
+    form { display: flex; flex-direction: column; gap: 6px; }
+    label { display: grid; gap: 2px; font-size: 0.86rem; }
+    input {
+      padding: 4px 8px;
+      border: 1px solid var(--line);
+      background: var(--panel);
+    }
+    .actions { display: flex; flex-direction: column; gap: 8px; }
+    button {
+      padding: 7px 10px;
+      border: 1px solid var(--ink);
+      background: transparent;
+    }
+    button.solid { background: var(--ink); color: var(--panel); }
+    #stop[data-kind="save"]:not(:disabled) {
+      background: var(--signal);
+      border-color: var(--signal);
+      color: var(--panel);
+      min-height: 2.5rem;
+    }
+    button:disabled { opacity: 0.45; }
+    #alert { margin: 0; min-height: 1.4em; color: var(--danger); }
+    #result { margin: 0; overflow-wrap: anywhere; }
+    .stage {
+      min-height: 0;
+      height: 100%;
+      overflow: hidden;
+      display: grid;
+      grid-template-columns: auto minmax(16rem, 1fr);
+      grid-template-rows: auto minmax(0, 1fr);
+      gap: 8px 12px;
+      padding: 10px 16px 12px 0;
+    }
+    .joints { display: grid; grid-template-columns: 220px 220px; gap: 6px; }
+    .arm { background: var(--panel); padding: 6px 8px; }
+    .arm h2 { margin: 0 0 2px; font-size: 0.86rem; font-weight: 650; }
+    .arm .hint { margin: 0 0 2px; font-size: 0.75rem; }
+    .arm.live .hint { color: var(--signal); }
+    .arm.stale .hint, .arm.missing .hint { color: var(--danger); }
+    .arm ol { display: flex; flex-wrap: wrap; gap: 4px 10px; margin: 0; padding: 0; list-style: none; font-variant-numeric: tabular-nums; }
+    .datasets {
+      grid-column: 2;
+      grid-row: 1 / span 2;
+      min-width: 0;
+      min-height: 0;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      background: var(--panel);
+      padding: 10px 12px;
+    }
+    .datasets h2 { margin: 0; font-size: 0.95rem; }
+    .datasets ul { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 6px; min-height: 0; overflow: auto; }
+    .datasets li { display: flex; justify-content: space-between; gap: 8px; align-items: center; background: var(--wall); padding: 6px 8px; }
+    .datasets li span { overflow-wrap: anywhere; }
+    .datasets button { padding: 6px 8px; flex: none; }
+    .monitors {
+      grid-column: 1;
+      grid-row: 2;
+      display: grid;
+      justify-items: start;
+      align-content: start;
+      gap: 8px;
+    }
+    .pair { display: grid; grid-template-columns: 214px 214px; gap: 12px; }
+    figure { margin: 0; position: relative; background: var(--well); overflow: hidden; }
+    .monitors > figure { width: 440px; height: 330px; }
+    .pair figure { width: 214px; height: 160px; }
+    canvas { width: 100%; height: 100%; display: block; background: var(--well); }
+    figcaption, .wait {
+      position: absolute;
+      left: 10px;
+      color: var(--caption);
+      text-shadow: 0 1px 2px #000;
+    }
+    figcaption { bottom: 8px; }
+    .wait { top: 50%; left: 0; right: 0; margin: 0; text-align: center; transform: translateY(-50%); }
+    @media (max-height: 760px) {
+      .monitors > figure { width: 360px; height: 270px; }
+      .pair { grid-template-columns: 174px 174px; }
+      .pair figure { width: 174px; height: 130px; }
+    }
+    @media (max-width: 900px) {
+      .shell { grid-template-columns: 1fr; height: auto; overflow: auto; }
+      html, body { overflow: auto; }
+      .stage { grid-template-columns: 1fr; grid-template-rows: auto auto auto; height: auto; padding: 12px 16px 16px; }
+      .datasets, .monitors { grid-column: 1; grid-row: auto; }
+    }
+    @media (prefers-reduced-motion: reduce) {
+      * { scroll-behavior: auto; }
+    }
+  </style>
+</head>
+<body>
+  <div class="shell">
+    <section class="rail">
+      <h1>示教</h1>
+      <p class="lead">三路画面可以一直看。只遥操不会写数据集。录制前先填时长，开始后不能改。到了设定时长会自动保存；想提前结束，点结束并保存。</p>
+      <p id="phase" data-phase="idle">空闲</p>
+      <p id="clock" class="fine" hidden></p>
+      <div class="actions">
+        <button type="button" id="teleop">进入遥操</button>
+      </div>
+      <form id="record-form">
+        <label>录制时长（秒）
+          <input id="duration" name="duration_s" type="number" min="1" max="3600" step="1" value="30" required>
+        </label>
+        <label>任务描述
+          <input id="task" name="task" type="text" maxlength="300" value="Flatten and fold the cloth precisely, then stack them properly." required>
+        </label>
+        <label>数据集 ID
+          <input id="repo" name="repo_id" type="text" value="xrrobot/fold" required>
+        </label>
+        <label>帧率
+          <input id="fps" name="fps" type="number" min="1" max="60" step="1" value="30" required>
+        </label>
+        <button class="solid" type="submit" id="start">开始录制</button>
+      </form>
+      <button type="button" id="stop" data-kind="save" disabled>结束并保存</button>
+      <p id="alert" role="status"></p>
+      <p id="result"></p>
+      <p class="fine">开始后机械臂会移动，先确认周围没有人或物体挡着。保存过程中不要关闭这个页面。</p>
+      <p class="fine">画面由相机直接推送，有新帧就显示。数据集按上面的帧率保存。实际数据集 ID 以保存后的显示为准，后面会带时间戳。到了设定时长会语音提醒。</p>
+    </section>
+    <div class="stage">
+    <section class="joints" aria-label="关节角度">
+      <article class="arm missing" id="arm-leader_left"><h2>示教臂 左</h2><p class="hint">没有数据</p><ol></ol></article>
+      <article class="arm missing" id="arm-leader_right"><h2>示教臂 右</h2><p class="hint">没有数据</p><ol></ol></article>
+      <article class="arm missing" id="arm-robot_left"><h2>整机 左</h2><p class="hint">没有数据</p><ol></ol></article>
+      <article class="arm missing" id="arm-robot_right"><h2>整机 右</h2><p class="hint">没有数据</p><ol></ol></article>
+    </section>
+    <section class="monitors" aria-label="相机">
+      <figure>
+        <canvas id="cam-head" aria-label="头部相机"></canvas>
+        <figcaption>头部</figcaption>
+        <p class="wait" id="wait-head">等待画面</p>
+      </figure>
+      <div class="pair">
+        <figure>
+          <canvas id="cam-left" aria-label="左相机"></canvas>
+          <figcaption>左</figcaption>
+          <p class="wait" id="wait-left">等待画面</p>
+        </figure>
+        <figure>
+          <canvas id="cam-right" aria-label="右相机"></canvas>
+          <figcaption>右</figcaption>
+          <p class="wait" id="wait-right">等待画面</p>
+        </figure>
+      </div>
+    </section>
+    <section class="datasets" aria-label="已录数据">
+      <h2>已录数据</h2>
+      <ul id="dataset-list"></ul>
+    </section>
+    </div>
+  </div>
+  <script>
+    const names = ["head", "left", "right"];
+    const armKeys = ["leader_left", "leader_right", "robot_left", "robot_right"];
+    const phaseText = {
+      idle: "空闲",
+      connecting: "正在连接机器人",
+      teleop: "遥操中",
+      recording: "录制中",
+      saving: "正在保存，请不要关闭页面"
+    };
+    const phaseEl = document.getElementById("phase");
+    const clockEl = document.getElementById("clock");
+    const alertEl = document.getElementById("alert");
+    const resultEl = document.getElementById("result");
+    const teleopBtn = document.getElementById("teleop");
+    const startBtn = document.getElementById("start");
+    const stopBtn = document.getElementById("stop");
+    const form = document.getElementById("record-form");
+    const fields = [...form.querySelectorAll("input")];
+    const datasetList = document.getElementById("dataset-list");
+    let posted = false;
+    let localError = "";
+    let spokenId = "";
+
+    function formBody() {
+      return {
+        duration_s: Number(document.getElementById("duration").value),
+        task: document.getElementById("task").value,
+        repo_id: document.getElementById("repo").value,
+        fps: Number(document.getElementById("fps").value)
+      };
+    }
+
+    async function post(url, body) {
+      posted = true;
+      localError = "";
+      paint({ phase: phaseEl.dataset.phase, mode: phaseEl.dataset.mode || "idle" });
+      try {
+        const response = await fetch(url, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: body ? JSON.stringify(body) : "{}"
+        });
+        const payload = await response.json();
+        if (!response.ok) localError = payload.error || "操作没有完成。";
+        if (payload.phase) paint(payload);
+        else paint({ phase: phaseEl.dataset.phase, mode: phaseEl.dataset.mode || "idle" });
+      } catch (error) {
+        localError = "页面和本机服务断开了。";
+        paint({ phase: phaseEl.dataset.phase, mode: phaseEl.dataset.mode || "idle" });
+      } finally {
+        posted = false;
+      }
+    }
+
+    function paint(state) {
+      const phase = state.phase || "idle";
+      phaseEl.dataset.phase = phase;
+      phaseEl.dataset.mode = state.mode || "";
+      phaseEl.textContent = phaseText[phase] || phase;
+      const busy = phase !== "idle";
+      fields.forEach((input) => { input.disabled = busy || posted; });
+      startBtn.disabled = busy || posted;
+      const recording = phase === "recording";
+      const connectingRecord = phase === "connecting" && state.mode === "record";
+      if (phase === "saving") {
+        stopBtn.disabled = true;
+        stopBtn.dataset.kind = "save";
+        stopBtn.textContent = "正在保存";
+      } else if (recording) {
+        stopBtn.disabled = posted;
+        stopBtn.dataset.kind = "save";
+        stopBtn.textContent = "结束并保存";
+      } else if (connectingRecord) {
+        stopBtn.disabled = posted;
+        stopBtn.dataset.kind = "cancel";
+        stopBtn.textContent = "取消";
+      } else {
+        stopBtn.disabled = true;
+        stopBtn.dataset.kind = "save";
+        stopBtn.textContent = "结束并保存";
+      }
+      const teleopActive = state.mode === "teleop" && (phase === "teleop" || phase === "connecting");
+      teleopBtn.disabled = posted || (busy && !teleopActive);
+      teleopBtn.textContent = teleopActive ? "退出遥操" : "进入遥操";
+      if (phase === "recording" || phase === "saving" || state.saved) {
+        clockEl.hidden = false;
+        clockEl.textContent = "已录 " + state.elapsed_s + " 秒 / 设定 " + state.duration_s + " 秒";
+      } else {
+        clockEl.hidden = true;
+      }
+      const message = state.error || localError || "";
+      if (message) alertEl.textContent = message;
+      else if (!posted) alertEl.textContent = "";
+      if (state.saved && state.dataset_id) {
+        resultEl.textContent = "已保存 " + state.dataset_id + (state.dataset_root ? "　" + state.dataset_root : "");
+      } else if (state.notice && (phase === "idle" || state.announce === "timeout")) {
+        resultEl.textContent = state.notice;
+      } else if (phase !== "idle") {
+        resultEl.textContent = "";
+      }
+      paintJoints(state.joints);
+      if (phase === "recording") spokenId = "";
+      if (state.announce === "timeout") speakTimeout(state.dataset_id);
+      const cameras = state.cameras && state.cameras.streams || {};
+      for (const name of names) {
+        const stream = cameras[name] || {};
+        document.getElementById("wait-" + name).hidden = !!stream.ok;
+      }
+      const cameraError = state.cameras && state.cameras.error;
+      if (cameraError && !state.cameras.running && !message) {
+        alertEl.textContent = "相机预览没有启动：" + cameraError;
+      }
+    }
+
+    function paintJoints(joints) {
+      for (const key of armKeys) {
+        const arm = document.getElementById("arm-" + key);
+        const data = (joints && joints[key]) || {};
+        const hint = arm.querySelector(".hint");
+        const list = arm.querySelector("ol");
+        const positions = data.positions || [];
+        arm.classList.remove("live", "stale", "missing");
+        if (!positions.length) {
+          arm.classList.add("missing");
+          hint.textContent = "没有数据";
+          list.replaceChildren();
+          continue;
+        }
+        list.replaceChildren(...positions.map((item) => {
+          const li = document.createElement("li");
+          li.textContent = item.name + " " + item.deg + "°";
+          return li;
+        }));
+        if (data.ok) {
+          arm.classList.add("live");
+          hint.textContent = "正常";
+        } else {
+          arm.classList.add("stale");
+          hint.textContent = "反馈中断";
+        }
+      }
+    }
+
+    function speakTimeout(datasetId) {
+      if (!window.speechSynthesis) return;
+      const token = datasetId || "timeout";
+      if (spokenId === token) return;
+      spokenId = token;
+      const utter = new SpeechSynthesisUtterance("录制时间到，正在保存");
+      utter.lang = "zh-CN";
+      window.speechSynthesis.cancel();
+      window.speechSynthesis.speak(utter);
+    }
+
+    function unlockSpeech() {
+      if (!window.speechSynthesis) return;
+      const utter = new SpeechSynthesisUtterance(" ");
+      utter.volume = 0;
+      window.speechSynthesis.speak(utter);
+    }
+
+    async function loadDatasets() {
+      try {
+        const response = await fetch("/api/datasets");
+        const payload = await response.json();
+        const recording = phaseEl.dataset.mode === "record" && phaseEl.dataset.phase !== "idle";
+        const rows = payload.datasets || [];
+        datasetList.replaceChildren();
+        if (!rows.length) {
+          const empty = document.createElement("li");
+          empty.textContent = "还没有录制数据";
+          datasetList.append(empty);
+          return;
+        }
+        for (const row of rows) {
+          const li = document.createElement("li");
+          const text = document.createElement("span");
+          text.textContent = row.repo_id + (row.episodes == null ? "" : "　" + row.episodes + " 段");
+          const button = document.createElement("button");
+          button.type = "button";
+          button.textContent = "删除";
+          button.disabled = recording;
+          button.addEventListener("click", () => removeDataset(row.repo_id));
+          li.append(text, button);
+          datasetList.append(li);
+        }
+      } catch (error) {
+        return;
+      }
+    }
+
+    async function removeDataset(repoId) {
+      if (!window.confirm("删除 " + repoId + " ？删掉后不能恢复。")) return;
+      const response = await fetch("/api/datasets/delete", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ repo_id: repoId })
+      });
+      const payload = await response.json();
+      if (!response.ok) {
+        localError = payload.error || "没有删除。";
+        alertEl.textContent = localError;
+        return;
+      }
+      loadDatasets();
+    }
+
+    async function refresh() {
+      try {
+        const response = await fetch("/api/status");
+        paint(await response.json());
+      } catch (error) {
+        if (!alertEl.textContent) alertEl.textContent = "页面和本机服务断开了。";
+      }
+    }
+
+    teleopBtn.addEventListener("click", () => {
+      const leaving = teleopBtn.textContent === "退出遥操";
+      post(leaving ? "/api/teleop/stop" : "/api/teleop/start");
+    });
+    form.addEventListener("submit", (event) => {
+      event.preventDefault();
+      unlockSpeech();
+      post("/api/record/start", formBody());
+    });
+    stopBtn.addEventListener("click", () => post("/api/record/stop"));
+    for (const name of names) {
+      const canvas = document.getElementById("cam-" + name);
+      const ctx = canvas.getContext("2d");
+      const src = new Image();
+      let retry = 0;
+      src.addEventListener("load", () => {
+        if (!src.naturalWidth) return;
+        if (canvas.width !== src.naturalWidth || canvas.height !== src.naturalHeight) {
+          canvas.width = src.naturalWidth;
+          canvas.height = src.naturalHeight;
+        }
+        ctx.drawImage(src, 0, 0);
+      });
+      function openStream() {
+        src.src = "/api/cameras/" + name + "/stream.mjpeg?t=" + Date.now();
+      }
+      src.addEventListener("error", () => {
+        window.clearTimeout(retry);
+        retry = window.setTimeout(openStream, 400);
+      });
+      openStream();
+    }
+    refresh();
+    loadDatasets();
+    setInterval(refresh, 400);
+    setInterval(loadDatasets, 2000);
+  </script>
+</body>
+</html>

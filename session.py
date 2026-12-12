@@ -1,0 +1,484 @@
+"""Teleop and one-episode recording for the official H1 LeRobot stack.
+
+The web server calls this module. Stopping sets an in-memory flag that the
+record loop already understands; the episode is saved with save_episode()
+and finalized before the robot is disconnected. A keyboard hook is not used,
+because lerobot-record listens to the machine keyboard rather than stdin.
+"""
+
+from __future__ import annotations
+
+import logging
+import shutil
+import threading
+import time
+from dataclasses import dataclass
+from pathlib import Path
+
+logger = logging.getLogger("xr-onerobot")
+
+PHASES = ("idle", "connecting", "teleop", "recording", "saving")
+_PHASE_TEXT = {
+    "connecting": "连接",
+    "teleop": "遥操",
+    "recording": "录制",
+    "saving": "保存",
+}
+_PLUGINS = False
+_ROBOT_ARGS = [
+    "--robot.type=onero_h1",
+    "--robot.id=h1",
+    "--robot.use_cameras=true",
+    '--robot.camera_names=["head","left","right"]',
+    "--teleop.type=onero_h1_ros_joint",
+    "--teleop.id=exo",
+    "--teleop.left_arm_topic=/left/joint_states",
+    "--teleop.right_arm_topic=/right/joint_states",
+    "--display_data=false",
+]
+
+
+class SessionBusy(Exception):
+    def __init__(self, phase: str):
+        label = _PHASE_TEXT.get(phase, phase)
+        super().__init__(f"当前正在{label}，请先结束。")
+        self.phase = phase
+
+
+class SessionIdle(Exception):
+    pass
+
+
+@dataclass(frozen=True)
+class RecordForm:
+    duration_s: float
+    task: str
+    repo_id: str
+    fps: int
+
+
+def parse_record_form(data: dict) -> RecordForm:
+    if not isinstance(data, dict):
+        raise ValueError("请求格式不正确。")
+    duration = _number(data.get("duration_s"), "录制时长请填 1 到 3600 秒。")
+    if duration < 1 or duration > 3600:
+        raise ValueError("录制时长请填 1 到 3600 秒。")
+    task = str(data.get("task", "")).strip()
+    if not task:
+        raise ValueError("请填写任务描述。")
+    if len(task) > 300:
+        raise ValueError("任务描述请控制在 300 字以内。")
+    repo_id = str(data.get("repo_id") or "xrrobot/fold").strip()
+    if repo_id.count("/") != 1 or ".." in repo_id:
+        raise ValueError("数据集 ID 需要形如 my/test，中间一个斜杠。")
+    user, name = repo_id.split("/", 1)
+    if not _id_piece(user) or not _id_piece(name):
+        raise ValueError("数据集 ID 只使用字母、数字、点、下划线和短横线。")
+    fps_value = data.get("fps", 30)
+    fps_number = _number(fps_value, "帧率请填 1 到 60 的整数。")
+    if fps_number != int(fps_number) or not 1 <= int(fps_number) <= 60:
+        raise ValueError("帧率请填 1 到 60 的整数。")
+    return RecordForm(duration_s=duration, task=task, repo_id=repo_id, fps=int(fps_number))
+
+
+def discard_unsaved(root: Path, repo_id: str) -> None:
+    """Remove a dataset directory created for a session that did not save."""
+    if repo_id.count("/") != 1 or ".." in repo_id:
+        return
+    user, name = repo_id.split("/", 1)
+    resolved = root.resolve()
+    if resolved.name != name or resolved.parent.name != user or not resolved.is_dir():
+        return
+    shutil.rmtree(resolved)
+
+
+class Session:
+    def __init__(self, teleop_runner=None, record_runner=None):
+        self._teleop_runner = teleop_runner or run_teleop
+        self._record_runner = record_runner or run_record
+        self._lock = threading.RLock()
+        self._events = {"exit_early": False, "rerecord_episode": False, "stop_recording": False}
+        self._done = threading.Event()
+        self._done.set()
+        self._thread: threading.Thread | None = None
+        self._loop_started: float | None = None
+        self.phase = "idle"
+        self.mode = "idle"
+        self.error = ""
+        self.notice = ""
+        self.dataset_id = ""
+        self.dataset_root = ""
+        self.saved = False
+        self.announce = ""
+        self.elapsed_s = 0.0
+        self.duration_s = 0.0
+        self.task = ""
+        self.repo_id = ""
+        self.fps = 30
+
+    def status(self) -> dict:
+        with self._lock:
+            elapsed = self.elapsed_s
+            if self.phase == "recording" and self._loop_started is not None:
+                elapsed = time.monotonic() - self._loop_started
+            return {
+                "phase": self.phase,
+                "mode": self.mode,
+                "error": self.error,
+                "notice": self.notice,
+                "dataset_id": self.dataset_id,
+                "dataset_root": self.dataset_root,
+                "saved": self.saved,
+                "announce": self.announce,
+                "elapsed_s": round(elapsed, 1),
+                "duration_s": self.duration_s,
+                "task": self.task,
+                "repo_id": self.repo_id,
+                "fps": self.fps,
+            }
+
+    def report(self, **fields) -> None:
+        with self._lock:
+            phase = fields.get("phase")
+            if phase == "recording" and self._loop_started is None:
+                self._loop_started = time.monotonic()
+            if phase == "saving" and self._loop_started is not None:
+                self.elapsed_s = time.monotonic() - self._loop_started
+            for key in ("phase", "error", "notice", "dataset_id", "dataset_root", "saved", "announce"):
+                if key in fields:
+                    setattr(self, key, fields[key])
+
+    def start_teleop(self) -> dict:
+        self._start("teleop", self._run_teleop, ())
+        return self.status()
+
+    def start_record(self, form: RecordForm) -> dict:
+        with self._lock:
+            self._ensure_idle()
+            self.duration_s = form.duration_s
+            self.task = form.task
+            self.repo_id = form.repo_id
+            self.fps = form.fps
+            self._start("record", self._run_record, (form,))
+        return self.status()
+
+    def stop_teleop(self, timeout: float = 180) -> dict:
+        return self._stop("teleop", timeout)
+
+    def stop_record(self, timeout: float = 180) -> dict:
+        return self._stop("record", timeout)
+
+    def request_stop(self) -> None:
+        with self._lock:
+            self._events["exit_early"] = True
+            self._events["stop_recording"] = True
+
+    def wait(self) -> None:
+        thread = self._thread
+        if thread is not None and thread is not threading.current_thread():
+            thread.join()
+
+    def _start(self, mode: str, target, args: tuple) -> None:
+        with self._lock:
+            self._ensure_idle()
+            self.phase = "connecting"
+            self.mode = mode
+            self.error = ""
+            self.notice = ""
+            self.dataset_id = ""
+            self.dataset_root = ""
+            self.saved = False
+            self.announce = ""
+            self.elapsed_s = 0.0
+            self._loop_started = None
+            self._events = {"exit_early": False, "rerecord_episode": False, "stop_recording": False}
+            done = threading.Event()
+            self._done = done
+            # 非守护线程：服务进程收到中断时也要等 save_episode 写完。
+            thread = threading.Thread(target=target, args=(*args, done), name=f"xr-{mode}")
+            thread.daemon = False
+            self._thread = thread
+            thread.start()
+
+    def _stop(self, mode: str, timeout: float) -> dict:
+        with self._lock:
+            if self.mode != mode or self.phase == "idle":
+                if self.phase == "idle":
+                    raise SessionIdle("当前没有在进行的操作。")
+                raise SessionBusy(self.phase)
+            self._events["exit_early"] = True
+            self._events["stop_recording"] = True
+            done = self._done
+        if not done.wait(timeout):
+            raise TimeoutError("保存仍在进行，请不要关闭页面。")
+        return self.status()
+
+    def _ensure_idle(self) -> None:
+        if self.phase != "idle":
+            raise SessionBusy(self.phase)
+
+    def _run_teleop(self, done: threading.Event) -> None:
+        self._guard(done, lambda: self._teleop_runner(self._events, self.report))
+
+    def _run_record(self, form: RecordForm, done: threading.Event) -> None:
+        self._guard(done, lambda: self._record_runner(form, self._events, self.report))
+
+    def _guard(self, done: threading.Event, run) -> None:
+        try:
+            run()
+        except Exception as exc:
+            logger.exception("示教会话失败")
+            text = f"{type(exc).__name__}: {exc}"
+            if len(text) > 500:
+                text = text[:500] + "…"
+            self.report(error=text)
+        finally:
+            with self._lock:
+                if self._done is done:
+                    self.phase = "idle"
+                    self.mode = "idle"
+            done.set()
+
+
+def run_teleop(events: dict, report) -> None:
+    cfg = _teleop_config()
+    from lerobot.processor import make_default_processors
+    from lerobot.robots import make_robot_from_config
+    from lerobot.teleoperators import make_teleoperator_from_config
+    from lerobot.utils.robot_utils import precise_sleep
+
+    teleop = make_teleoperator_from_config(cfg.teleop)
+    robot = make_robot_from_config(cfg.robot)
+    teleop_action_processor, robot_action_processor, _observation = make_default_processors()
+    teleop_on = robot_on = False
+    try:
+        report(phase="connecting")
+        teleop.connect()
+        teleop_on = True
+        robot.connect()
+        robot_on = True
+        if events["exit_early"]:
+            report(notice="已退出遥操")
+            return
+        report(phase="teleop")
+        fps = max(int(cfg.fps), 1)
+        warned = 0.0
+        while not events["exit_early"]:
+            started = time.perf_counter()
+            observation = robot.get_observation()
+            action = teleop.get_action()
+            action = teleop_action_processor((action, observation))
+            action = robot_action_processor((action, observation))
+            robot.send_action(action)
+            elapsed = time.perf_counter() - started
+            if elapsed > 1 / fps and time.monotonic() - warned > 5:
+                logger.warning("遥操循环 %.1f Hz，目标 %s Hz", 1 / elapsed, fps)
+                warned = time.monotonic()
+            precise_sleep(max(1 / fps - elapsed, 0.0))
+        report(notice="已退出遥操")
+    finally:
+        _disconnect(teleop if teleop_on else None, robot if robot_on else None)
+
+
+def run_record(form: RecordForm, events: dict, report) -> None:
+    cfg = _record_config(form)
+    from lerobot.datasets import (
+        LeRobotDataset,
+        VideoEncodingManager,
+        aggregate_pipeline_dataset_features,
+        create_initial_features,
+    )
+    from lerobot.processor import make_default_processors
+    from lerobot.robots import make_robot_from_config
+    from lerobot.scripts.lerobot_record import record_loop
+    from lerobot.teleoperators import make_teleoperator_from_config
+    from lerobot.utils.feature_utils import combine_feature_dicts
+
+    repo_id = cfg.dataset.repo_id
+    report(dataset_id=repo_id)
+    robot = make_robot_from_config(cfg.robot)
+    teleop = make_teleoperator_from_config(cfg.teleop)
+    teleop_action_processor, robot_action_processor, robot_observation_processor = make_default_processors()
+    features = combine_feature_dicts(
+        aggregate_pipeline_dataset_features(
+            pipeline=teleop_action_processor,
+            initial_features=create_initial_features(action=robot.action_features),
+            use_videos=cfg.dataset.video,
+        ),
+        aggregate_pipeline_dataset_features(
+            pipeline=robot_observation_processor,
+            initial_features=create_initial_features(observation=robot.observation_features),
+            use_videos=cfg.dataset.video,
+        ),
+    )
+    cameras = getattr(robot, "cameras", {}) or {}
+    dataset = LeRobotDataset.create(
+        repo_id,
+        cfg.dataset.fps,
+        root=cfg.dataset.root,
+        robot_type=robot.name,
+        features=features,
+        use_videos=cfg.dataset.video,
+        image_writer_processes=cfg.dataset.num_image_writer_processes,
+        image_writer_threads=cfg.dataset.num_image_writer_threads_per_camera * len(cameras),
+        batch_encoding_size=cfg.dataset.video_encoding_batch_size,
+        camera_encoder=cfg.dataset.camera_encoder,
+        encoder_threads=cfg.dataset.encoder_threads,
+        streaming_encoding=cfg.dataset.streaming_encoding,
+        encoder_queue_maxsize=cfg.dataset.encoder_queue_maxsize,
+    )
+    root = Path(dataset.root)
+    report(dataset_id=repo_id, dataset_root=str(root))
+    saved = False
+    robot_on = teleop_on = False
+    try:
+        report(phase="connecting")
+        robot.connect()
+        robot_on = True
+        teleop.connect()
+        teleop_on = True
+        if events["exit_early"]:
+            report(notice="已断开，未保存")
+            return
+        report(phase="recording")
+        with VideoEncodingManager(dataset):
+            record_loop(
+                robot=robot,
+                events=events,
+                fps=cfg.dataset.fps,
+                teleop_action_processor=teleop_action_processor,
+                robot_action_processor=robot_action_processor,
+                robot_observation_processor=robot_observation_processor,
+                dataset=dataset,
+                teleop=teleop,
+                control_time_s=form.duration_s,
+                single_task=form.task,
+                display_data=False,
+            )
+            timed_out = not stopped_by_user(events)
+            if dataset.has_pending_frames():
+                if timed_out:
+                    report(phase="saving", announce="timeout", notice="录制时间到，正在保存")
+                else:
+                    report(phase="saving")
+                dataset.save_episode()
+                saved = True
+                print(f"Dataset: {repo_id}", flush=True)
+                print(f"Dataset root: {root}", flush=True)
+                report(saved=True, notice=f"已保存 {repo_id}", dataset_id=repo_id, dataset_root=str(root))
+            else:
+                if timed_out:
+                    report(announce="timeout", notice="录制时间到，没有采集到帧，未保存")
+                else:
+                    report(notice="没有采集到帧，未保存")
+    finally:
+        _stop_image_writer(dataset)
+        try:
+            dataset.finalize()
+        except Exception:
+            logger.exception("数据集收尾失败")
+        if not saved:
+            try:
+                discard_unsaved(root, repo_id)
+            except Exception:
+                logger.exception("清理未保存数据集失败")
+        _disconnect(teleop if teleop_on else None, robot if robot_on else None)
+
+
+def stopped_by_user(events: dict) -> bool:
+    return bool(events.get("stop_recording"))
+
+
+def _teleop_config():
+    import draccus
+    from lerobot.scripts.lerobot_teleoperate import TeleoperateConfig
+
+    _ensure_plugins()
+    return draccus.parse(config_class=TeleoperateConfig, args=_official_args("lerobot-teleoperate"))
+
+
+def _record_config(form: RecordForm):
+    import draccus
+    from lerobot.scripts.lerobot_record import RecordConfig
+
+    _ensure_plugins()
+    cfg = draccus.parse(config_class=RecordConfig, args=_official_args("lerobot-record"))
+    cfg.dataset.repo_id = form.repo_id
+    cfg.dataset.single_task = form.task
+    cfg.dataset.fps = form.fps
+    cfg.dataset.episode_time_s = form.duration_s
+    cfg.dataset.num_episodes = 1
+    cfg.dataset.reset_time_s = 0
+    cfg.dataset.push_to_hub = False
+    cfg.dataset.video = True
+    cfg.play_sounds = False
+    cfg.display_data = False
+    cfg.dataset.stamp_repo_id()
+    return cfg
+
+
+def _official_args(command: str) -> list[str]:
+    """Apply the same leader-arm defaults the official command sets before parsing.
+
+    ``lerobot-teleoperate`` marks the leader for teleop and sends handshake 20.
+    Without that, ``/left/joint_states`` and ``/right/joint_states`` stay empty
+    and ``get_action()`` reports missing keys.
+    """
+    from onero_h1_lerobot.native_cli import configure_for_command
+
+    argv = [command, *_ROBOT_ARGS]
+    configure_for_command(argv)
+    return argv[1:]
+
+
+def _ensure_plugins() -> None:
+    global _PLUGINS
+    if _PLUGINS:
+        return
+    try:
+        from lerobot.utils.import_utils import register_third_party_plugins
+    except ImportError as exc:
+        raise RuntimeError(
+            "当前解释器没有官方 H1 环境。请先 source ~/h1_env.sh，再用该环境的 python 启动。"
+        ) from exc
+    register_third_party_plugins()
+    _PLUGINS = True
+
+
+def _stop_image_writer(dataset) -> None:
+    writer = getattr(dataset, "writer", None)
+    image_writer = getattr(writer, "image_writer", None) if writer is not None else None
+    if image_writer is None:
+        return
+    try:
+        image_writer.stop()
+    except Exception:
+        logger.exception("图像写入线程停止失败")
+
+
+def _disconnect(teleop, robot) -> None:
+    for device, label in ((teleop, "主臂"), (robot, "机器人")):
+        if device is None:
+            continue
+        try:
+            device.disconnect()
+        except Exception:
+            logger.exception("%s断开失败", label)
+
+
+def _number(value, message: str) -> float:
+    if isinstance(value, bool) or (isinstance(value, str) and not value.strip()):
+        raise ValueError(message)
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        raise ValueError(message) from None
+    if number != number or number in (float("inf"), float("-inf")):
+        raise ValueError(message)
+    return number
+
+
+def _id_piece(value: str) -> bool:
+    if not value:
+        return False
+    return all(character.isalnum() or character in "._-" for character in value)

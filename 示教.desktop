@@ -1,0 +1,10 @@
+[Desktop Entry]
+Version=1.0
+Type=Application
+Name=示教
+Comment=打开终端启动示教网页，并打开浏览器
+Exec=gnome-terminal --title=示教 --working-directory=/home/xrrobot/xr-onerobot-lerobot -- /home/xrrobot/xr-onerobot-lerobot/start-page.sh
+Icon=utilities-terminal
+Terminal=false
+Categories=Utility;
+StartupNotify=true
