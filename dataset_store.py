@@ -7,9 +7,11 @@ datasets package, and lerobot-record then fails with
 
 from __future__ import annotations
 
+import datetime
 import io
 import json
 import os
+import re
 import shutil
 import time
 import zipfile
@@ -18,6 +20,7 @@ from pathlib import Path
 _CAMERA_ORDER = {"head": 0, "left": 1, "right": 2}
 _CAMERA_LABELS = {"head": "头部", "left": "左", "right": "右"}
 _STORED_SUFFIXES = frozenset({".mp4", ".avi", ".mov", ".mkv", ".jpg", ".jpeg", ".png", ".gz", ".zip", ".parquet"})
+_REPO_DATE_RE = re.compile(r"_(\d{4})(\d{2})(\d{2})_\d{6}$")
 
 
 def dataset_home() -> Path:
@@ -51,6 +54,7 @@ def list_datasets(home: Path | None = None) -> list[dict]:
             and fps > 0
         ):
             duration_s = round(total_frames / fps, 1)
+        updated_at = info.stat().st_mtime
         rows.append(
             {
                 "repo_id": repo_id,
@@ -60,11 +64,38 @@ def list_datasets(home: Path | None = None) -> list[dict]:
                 "duration_s": duration_s,
                 "videos": _list_videos(dataset),
                 "root": str(dataset),
-                "updated_at": info.stat().st_mtime,
+                "updated_at": updated_at,
+                "date": _dataset_date(repo_id, updated_at),
             }
         )
     rows.sort(key=lambda row: row["updated_at"], reverse=True)
-    return rows[:50]
+    return rows
+
+
+def summarize_datasets(rows: list[dict]) -> dict:
+    counts: dict[str, int] = {}
+    for row in rows:
+        day = str(row.get("date") or "").strip()
+        if not day:
+            day = _dataset_date(str(row.get("repo_id", "")), float(row.get("updated_at") or 0.0))
+        counts[day] = counts.get(day, 0) + 1
+    return {
+        "total": len(rows),
+        "by_date": [{"date": day, "count": counts[day]} for day in sorted(counts, reverse=True)],
+    }
+
+
+def _dataset_date(repo_id: str, updated_at: float) -> str:
+    match = _REPO_DATE_RE.search(repo_id)
+    if match is not None:
+        year, month, day = match.groups()
+        try:
+            datetime.date(int(year), int(month), int(day))
+        except ValueError:
+            pass
+        else:
+            return f"{year}-{month}-{day}"
+    return time.strftime("%Y-%m-%d", time.localtime(updated_at))
 
 
 def delete_dataset(repo_id: str, home: Path | None = None) -> None:

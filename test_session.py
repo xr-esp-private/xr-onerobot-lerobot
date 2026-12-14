@@ -151,6 +151,10 @@ class CameraTopicTests(unittest.TestCase):
             "/api/datasets/download",
             "下载所选",
             "全选",
+            "dataset-total",
+            "dataset-dates",
+            "date-group-head",
+            "共 0 条",
             'id="duration" name="duration_s" type="number" min="1" max="3600" step="1" value="300"',
         ):
             self.assertIn(text, html)
@@ -475,6 +479,58 @@ class DatasetTests(unittest.TestCase):
                 server.server_close()
                 thread.join(timeout=2)
                 app.SESSION = prev_session
+                if previous is None:
+                    os.environ.pop("HF_LEROBOT_HOME", None)
+                else:
+                    os.environ["HF_LEROBOT_HOME"] = previous
+
+    def test_date_extraction_summary_and_no_50_item_cap(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            # 30 recordings stamped 2026-12-14, 24 stamped 2026-12-13, plus 1 unstamped using mtime (2026-12-10).
+            for idx in range(30):
+                root = home / "xrrobot" / f"fold_20261214_{100000 + idx:06d}"
+                (root / "meta").mkdir(parents=True)
+                (root / "meta" / "info.json").write_text(json.dumps({"total_episodes": 1}), encoding="utf-8")
+            for idx in range(24):
+                root = home / "xrrobot" / f"fold_20261213_{100000 + idx:06d}"
+                (root / "meta").mkdir(parents=True)
+                (root / "meta" / "info.json").write_text(json.dumps({"total_episodes": 1}), encoding="utf-8")
+            custom = home / "xrrobot" / "custom_take"
+            (custom / "meta").mkdir(parents=True)
+            info = custom / "meta" / "info.json"
+            info.write_text(json.dumps({"total_episodes": 1}), encoding="utf-8")
+            ts_dec10 = time.mktime((2026, 12, 10, 12, 0, 0, 0, 0, -1))
+            os.utime(info, (ts_dec10, ts_dec10))
+
+            rows = dataset_store.list_datasets(home)
+            self.assertEqual(len(rows), 55)
+            summary = dataset_store.summarize_datasets(rows)
+            self.assertEqual(summary["total"], 55)
+            self.assertEqual(
+                summary["by_date"],
+                [
+                    {"date": "2026-12-14", "count": 30},
+                    {"date": "2026-12-13", "count": 24},
+                    {"date": "2026-12-10", "count": 1},
+                ],
+            )
+
+            previous = os.environ.get("HF_LEROBOT_HOME")
+            os.environ["HF_LEROBOT_HOME"] = str(home)
+            server = app.AppServer(("127.0.0.1", 0), app.Handler)
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            try:
+                with urllib.request.urlopen(f"http://127.0.0.1:{server.server_address[1]}/api/datasets") as resp:
+                    payload = json.loads(resp.read().decode("utf-8"))
+                self.assertEqual(len(payload["datasets"]), 55)
+                self.assertEqual(payload["summary"]["total"], 55)
+                self.assertEqual(payload["summary"]["by_date"][0], {"date": "2026-12-14", "count": 30})
+            finally:
+                server.shutdown()
+                server.server_close()
+                thread.join(timeout=2)
                 if previous is None:
                     os.environ.pop("HF_LEROBOT_HOME", None)
                 else:

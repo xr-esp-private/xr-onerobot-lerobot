@@ -129,12 +129,52 @@
       padding: 10px 12px;
     }
     .datasets h2 { margin: 0; font-size: 0.95rem; }
+    .count-badge {
+      font-size: 0.82rem;
+      font-weight: 500;
+      color: #3d4a43;
+      margin-left: 6px;
+      font-variant-numeric: tabular-nums;
+    }
     .datasets-head {
       display: flex;
       justify-content: space-between;
       align-items: center;
       gap: 8px;
       flex-wrap: wrap;
+    }
+    .datasets-dates {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+    }
+    .date-chip {
+      padding: 3px 8px;
+      font-size: 0.8rem;
+      border: 1px solid var(--line);
+      background: var(--wall);
+      color: var(--ink);
+      font-variant-numeric: tabular-nums;
+    }
+    .date-chip.active {
+      background: var(--ink);
+      border-color: var(--ink);
+      color: var(--panel);
+    }
+    .datasets li.date-group-head {
+      background: transparent;
+      border-bottom: 1px solid var(--line);
+      padding: 4px 2px;
+      font-size: 0.82rem;
+      font-weight: 600;
+      color: #3d4a43;
+      font-variant-numeric: tabular-nums;
+    }
+    .datasets li.date-group-head .group-pick {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      cursor: pointer;
     }
     .datasets-bulk {
       display: flex;
@@ -346,12 +386,13 @@
       </section>
       <section class="datasets" aria-label="已录数据">
         <div class="datasets-head">
-          <h2>已录数据</h2>
+          <h2>已录数据<span id="dataset-total" class="count-badge">共 0 条</span></h2>
           <div class="datasets-bulk">
             <label><input type="checkbox" id="dataset-select-all">全选</label>
             <button type="button" id="download-selected" disabled>下载所选</button>
           </div>
         </div>
+        <div class="datasets-dates" id="dataset-dates" aria-label="按日期筛选"></div>
         <ul id="dataset-list"></ul>
       </section>
     </div>
@@ -400,6 +441,8 @@
     const form = document.getElementById("record-form");
     const fields = [...form.querySelectorAll("input")];
     const datasetList = document.getElementById("dataset-list");
+    const datasetTotalEl = document.getElementById("dataset-total");
+    const datasetDatesEl = document.getElementById("dataset-dates");
     const datasetSelectAll = document.getElementById("dataset-select-all");
     const downloadSelectedBtn = document.getElementById("download-selected");
     const headReadout = document.getElementById("head-readout");
@@ -422,6 +465,7 @@
     let spokenId = "";
     let lastDatasets = [];
     let datasetRenderSig = "";
+    let activeDate = "all";
     const selectedDatasets = new Set();
     let streamsActive = false;
     const streamControllers = new Map();
@@ -636,24 +680,111 @@
       formEl.remove();
     }
 
+    function localToday() {
+      const d = new Date();
+      return (
+        d.getFullYear() +
+        "-" +
+        String(d.getMonth() + 1).padStart(2, "0") +
+        "-" +
+        String(d.getDate()).padStart(2, "0")
+      );
+    }
+
+    function datasetDate(row) {
+      if (row && row.date) return String(row.date);
+      if (row && typeof row.updated_at === "number" && Number.isFinite(row.updated_at)) {
+        const d = new Date(row.updated_at * 1000);
+        return (
+          d.getFullYear() +
+          "-" +
+          String(d.getMonth() + 1).padStart(2, "0") +
+          "-" +
+          String(d.getDate()).padStart(2, "0")
+        );
+      }
+      return "未知日期";
+    }
+
+    function formatDateHeading(dateStr) {
+      return dateStr === localToday() ? dateStr + "（今天）" : dateStr;
+    }
+
+    function visibleDatasets(rows) {
+      return activeDate === "all" ? rows : rows.filter((row) => datasetDate(row) === activeDate);
+    }
+
+    function dateCountMap(rows) {
+      const counts = new Map();
+      for (const row of rows) {
+        const day = datasetDate(row);
+        counts.set(day, (counts.get(day) || 0) + 1);
+      }
+      return new Map([...counts.entries()].sort((a, b) => b[0].localeCompare(a[0])));
+    }
+
+    function renderDateChips(rows, counts) {
+      if (activeDate === "all") {
+        datasetTotalEl.textContent = "共 " + rows.length + " 条";
+      } else {
+        datasetTotalEl.textContent = "共 " + rows.length + " 条 · 当前 " + (counts.get(activeDate) || 0) + " 条";
+      }
+      datasetDatesEl.replaceChildren();
+      if (!rows.length) return;
+      const allBtn = document.createElement("button");
+      allBtn.type = "button";
+      allBtn.className = "date-chip" + (activeDate === "all" ? " active" : "");
+      allBtn.textContent = "全部 (" + rows.length + ")";
+      allBtn.addEventListener("click", () => {
+        if (activeDate === "all") return;
+        activeDate = "all";
+        selectedDatasets.clear();
+        datasetRenderSig = "";
+        renderDatasets(lastDatasets);
+      });
+      datasetDatesEl.append(allBtn);
+      for (const [day, count] of counts.entries()) {
+        const chip = document.createElement("button");
+        chip.type = "button";
+        chip.className = "date-chip" + (activeDate === day ? " active" : "");
+        chip.textContent = formatDateHeading(day) + " (" + count + ")";
+        chip.addEventListener("click", () => {
+          if (activeDate === day) return;
+          activeDate = day;
+          selectedDatasets.clear();
+          datasetRenderSig = "";
+          renderDatasets(lastDatasets);
+        });
+        datasetDatesEl.append(chip);
+      }
+    }
+
     function syncDatasetSelectionUi() {
       const phase = phaseEl.dataset.phase || "idle";
       const mode = phaseEl.dataset.mode || "";
       const recording = mode === "record" && phase !== "idle";
-      const validIds = new Set(lastDatasets.map((row) => row.repo_id));
+      const visible = visibleDatasets(lastDatasets);
+      const validIds = new Set(visible.map((row) => row.repo_id));
       for (const id of [...selectedDatasets]) {
         if (!validIds.has(id)) selectedDatasets.delete(id);
       }
-      const total = lastDatasets.length;
+      const total = visible.length;
       const count = selectedDatasets.size;
       datasetSelectAll.disabled = total === 0;
       datasetSelectAll.checked = total > 0 && count === total;
       datasetSelectAll.indeterminate = count > 0 && count < total;
+      for (const groupCb of datasetList.querySelectorAll(".date-group-check")) {
+        const day = groupCb.dataset.date;
+        const groupRows = visible.filter((row) => datasetDate(row) === day);
+        const picked = groupRows.filter((row) => selectedDatasets.has(row.repo_id)).length;
+        groupCb.checked = groupRows.length > 0 && picked === groupRows.length;
+        groupCb.indeterminate = picked > 0 && picked < groupRows.length;
+      }
       downloadSelectedBtn.disabled = recording || count === 0;
       if (count === 0) {
         downloadSelectedBtn.textContent = "下载所选";
       } else if (count === total) {
-        downloadSelectedBtn.textContent = "下载全部 (" + count + ")";
+        downloadSelectedBtn.textContent = (activeDate === "all" ? "下载全部 (" : "下载当天 (") + count + ")";
       } else {
         downloadSelectedBtn.textContent = "下载所选 (" + count + ")";
       }
@@ -664,66 +795,109 @@
       const mode = phaseEl.dataset.mode || "";
       const busy = phase !== "idle";
       const recording = mode === "record" && busy;
-      const validIds = new Set(rows.map((row) => row.repo_id));
+      const counts = dateCountMap(rows);
+      if (activeDate !== "all" && !counts.has(activeDate)) {
+        activeDate = "all";
+      }
+      const visible = visibleDatasets(rows);
+      const validIds = new Set(visible.map((row) => row.repo_id));
       for (const id of [...selectedDatasets]) {
         if (!validIds.has(id)) selectedDatasets.delete(id);
       }
       const sig = JSON.stringify(
-        rows.map((row) => [row.repo_id, row.episodes, row.duration_s, (row.videos || []).length])
-      ) + "|" + busy + "|" + recording;
+        rows.map((row) => [row.repo_id, datasetDate(row), row.episodes, row.duration_s, (row.videos || []).length])
+      ) + "|" + activeDate + "|" + localToday() + "|" + busy + "|" + recording;
       if (sig === datasetRenderSig) {
         syncDatasetSelectionUi();
         return;
       }
       datasetRenderSig = sig;
+      renderDateChips(rows, counts);
       datasetList.replaceChildren();
-      if (!rows.length) {
+      if (!visible.length) {
         const empty = document.createElement("li");
         empty.textContent = "还没有录制数据";
         datasetList.append(empty);
         syncDatasetSelectionUi();
         return;
       }
-      for (const row of rows) {
-        const li = document.createElement("li");
-        const pick = document.createElement("label");
-        pick.className = "row-pick";
-        const checkbox = document.createElement("input");
-        checkbox.type = "checkbox";
-        checkbox.className = "dataset-check";
-        checkbox.checked = selectedDatasets.has(row.repo_id);
-        checkbox.addEventListener("change", () => {
-          if (checkbox.checked) selectedDatasets.add(row.repo_id);
-          else selectedDatasets.delete(row.repo_id);
+      const groups = new Map();
+      for (const row of visible) {
+        const day = datasetDate(row);
+        if (!groups.has(day)) groups.set(day, []);
+        groups.get(day).push(row);
+      }
+      const sortedGroups = [...groups.entries()].sort((a, b) => b[0].localeCompare(a[0]));
+      for (const [day, groupRows] of sortedGroups) {
+        const head = document.createElement("li");
+        head.className = "date-group-head";
+        const groupPick = document.createElement("label");
+        groupPick.className = "group-pick";
+        const groupCb = document.createElement("input");
+        groupCb.type = "checkbox";
+        groupCb.className = "date-group-check";
+        groupCb.dataset.date = day;
+        groupCb.addEventListener("change", () => {
+          for (const row of groupRows) {
+            if (groupCb.checked) selectedDatasets.add(row.repo_id);
+            else selectedDatasets.delete(row.repo_id);
+          }
+          for (const cb of datasetList.querySelectorAll(".dataset-check")) {
+            if (cb.dataset.date === day) cb.checked = groupCb.checked;
+          }
           syncDatasetSelectionUi();
         });
-        const text = document.createElement("span");
-        text.textContent = datasetRowLabel(row);
-        pick.append(checkbox, text);
-        const actions = document.createElement("div");
-        actions.className = "row-actions";
-        if (row.videos && row.videos.length) {
-          const playBtn = document.createElement("button");
-          playBtn.type = "button";
-          playBtn.textContent = "回放";
-          playBtn.disabled = busy;
-          playBtn.addEventListener("click", () => openPlayer(row));
-          actions.append(playBtn);
+        const heading = document.createElement("span");
+        heading.textContent = formatDateHeading(day);
+        groupPick.append(groupCb, heading);
+        const groupCount = document.createElement("span");
+        groupCount.className = "group-count";
+        groupCount.textContent = groupRows.length + " 条";
+        head.append(groupPick, groupCount);
+        datasetList.append(head);
+
+        for (const row of groupRows) {
+          const li = document.createElement("li");
+          const pick = document.createElement("label");
+          pick.className = "row-pick";
+          const checkbox = document.createElement("input");
+          checkbox.type = "checkbox";
+          checkbox.className = "dataset-check";
+          checkbox.dataset.date = day;
+          checkbox.checked = selectedDatasets.has(row.repo_id);
+          checkbox.addEventListener("change", () => {
+            if (checkbox.checked) selectedDatasets.add(row.repo_id);
+            else selectedDatasets.delete(row.repo_id);
+            syncDatasetSelectionUi();
+          });
+          const text = document.createElement("span");
+          text.textContent = datasetRowLabel(row);
+          pick.append(checkbox, text);
+          const actions = document.createElement("div");
+          actions.className = "row-actions";
+          if (row.videos && row.videos.length) {
+            const playBtn = document.createElement("button");
+            playBtn.type = "button";
+            playBtn.textContent = "回放";
+            playBtn.disabled = busy;
+            playBtn.addEventListener("click", () => openPlayer(row));
+            actions.append(playBtn);
+          }
+          const dlBtn = document.createElement("button");
+          dlBtn.type = "button";
+          dlBtn.textContent = "下载";
+          dlBtn.disabled = recording;
+          dlBtn.addEventListener("click", () => triggerArchiveDownload([row.repo_id], false));
+          actions.append(dlBtn);
+          const delBtn = document.createElement("button");
+          delBtn.type = "button";
+          delBtn.textContent = "删除";
+          delBtn.disabled = recording;
+          delBtn.addEventListener("click", () => removeDataset(row.repo_id));
+          actions.append(delBtn);
+          li.append(pick, actions);
+          datasetList.append(li);
         }
-        const dlBtn = document.createElement("button");
-        dlBtn.type = "button";
-        dlBtn.textContent = "下载";
-        dlBtn.disabled = recording;
-        dlBtn.addEventListener("click", () => triggerArchiveDownload([row.repo_id], false));
-        actions.append(dlBtn);
-        const delBtn = document.createElement("button");
-        delBtn.type = "button";
-        delBtn.textContent = "删除";
-        delBtn.disabled = recording;
-        delBtn.addEventListener("click", () => removeDataset(row.repo_id));
-        actions.append(delBtn);
-        li.append(pick, actions);
-        datasetList.append(li);
       }
       syncDatasetSelectionUi();
     }
@@ -788,10 +962,11 @@
     }
     headCenterBtn.addEventListener("click", () => postHead("/api/head/center"));
     datasetSelectAll.addEventListener("change", () => {
+      const visible = visibleDatasets(lastDatasets);
       if (datasetSelectAll.checked) {
-        for (const row of lastDatasets) selectedDatasets.add(row.repo_id);
+        for (const row of visible) selectedDatasets.add(row.repo_id);
       } else {
-        selectedDatasets.clear();
+        for (const row of visible) selectedDatasets.delete(row.repo_id);
       }
       for (const checkbox of datasetList.querySelectorAll(".dataset-check")) {
         checkbox.checked = datasetSelectAll.checked;
@@ -800,7 +975,7 @@
     });
     downloadSelectedBtn.addEventListener("click", () => {
       if (selectedDatasets.size === 0) return;
-      const chosen = lastDatasets
+      const chosen = visibleDatasets(lastDatasets)
         .map((row) => row.repo_id)
         .filter((repoId) => selectedDatasets.has(repoId));
       if (!chosen.length) return;

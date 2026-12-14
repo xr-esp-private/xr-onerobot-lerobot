@@ -45,7 +45,8 @@ class Handler(BaseHTTPRequestHandler):
             self._send_json(200, _status())
             return
         if path == "/api/datasets":
-            self._send_json(200, {"datasets": dataset_store.list_datasets()})
+            rows = dataset_store.list_datasets()
+            self._send_json(200, {"datasets": rows, "summary": dataset_store.summarize_datasets(rows)})
             return
         if path == "/api/datasets/download":
             params = parse_qs(parsed.query)
@@ -100,7 +101,8 @@ class Handler(BaseHTTPRequestHandler):
                 if _recording():
                     raise ValueError("正在录制，先结束再删除。")
                 dataset_store.delete_dataset(str(body.get("repo_id", "")))
-                self._send_json(200, {"ok": True, "datasets": dataset_store.list_datasets()})
+                rows = dataset_store.list_datasets()
+                self._send_json(200, {"ok": True, "datasets": rows, "summary": dataset_store.summarize_datasets(rows)})
             elif path == "/api/head/step":
                 axis, delta_deg = parse_head_step(body)
                 if HEAD is None:
