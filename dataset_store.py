@@ -7,13 +7,17 @@ datasets package, and lerobot-record then fails with
 
 from __future__ import annotations
 
+import io
 import json
 import os
 import shutil
+import time
+import zipfile
 from pathlib import Path
 
 _CAMERA_ORDER = {"head": 0, "left": 1, "right": 2}
 _CAMERA_LABELS = {"head": "头部", "left": "左", "right": "右"}
+_STORED_SUFFIXES = frozenset({".mp4", ".avi", ".mov", ".mkv", ".jpg", ".jpeg", ".png", ".gz", ".zip", ".parquet"})
 
 
 def dataset_home() -> Path:
@@ -84,6 +88,73 @@ def resolve_video_path(repo_id: str, rel_path: str, home: Path | None = None) ->
     if videos_root not in target.parents or not target.is_file():
         raise ValueError("没有找到这个视频。")
     return target
+
+
+def resolve_dataset_dirs(repo_ids: list[str], home: Path | None = None) -> list[tuple[str, Path]]:
+    unique: list[str] = []
+    seen: set[str] = set()
+    for raw in repo_ids:
+        repo_id = str(raw).strip()
+        if not repo_id or repo_id in seen:
+            continue
+        seen.add(repo_id)
+        unique.append(repo_id)
+    if not unique:
+        raise ValueError("请至少选择一条数据。")
+    return [(repo_id, _dataset_dir(repo_id, home)) for repo_id in unique]
+
+
+def archive_filename(repo_ids: list[str], now: time.struct_time | None = None) -> str:
+    if len(repo_ids) == 1:
+        user, name = _repo_parts(repo_ids[0])
+        return f"{user}__{name}.zip"
+    stamp = time.strftime("%Y%m%d_%H%M%S", now or time.localtime())
+    return f"lerobot_datasets_{len(repo_ids)}items_{stamp}.zip"
+
+
+class _NonSeekableWriter(io.RawIOBase):
+    def __init__(self, out):
+        self._out = out
+
+    def writable(self) -> bool:
+        return True
+
+    def seekable(self) -> bool:
+        return False
+
+    def write(self, data) -> int:
+        self._out.write(data)
+        return len(data)
+
+    def flush(self) -> None:
+        self._out.flush()
+
+
+def write_datasets_zip(output_stream, datasets: list[tuple[str, Path]]) -> None:
+    writer = _NonSeekableWriter(output_stream)
+    with zipfile.ZipFile(writer, mode="w", allowZip64=True) as zf:
+        for repo_id, dataset_dir in datasets:
+            root = dataset_dir.resolve()
+            for entry in sorted(root.rglob("*")):
+                resolved = entry.resolve()
+                if root not in resolved.parents or not resolved.is_file():
+                    continue
+                rel = resolved.relative_to(root).as_posix()
+                st = resolved.stat()
+                dt = time.localtime(st.st_mtime)[:6]
+                if dt[0] < 1980:
+                    dt = (1980, 1, 1, 0, 0, 0)
+                zinfo = zipfile.ZipInfo(f"{repo_id}/{rel}", date_time=dt)
+                zinfo.compress_type = (
+                    zipfile.ZIP_STORED if resolved.suffix.lower() in _STORED_SUFFIXES else zipfile.ZIP_DEFLATED
+                )
+                with zf.open(zinfo, "w", force_zip64=st.st_size >= (1 << 31)) as dst, resolved.open("rb") as src:
+                    while True:
+                        chunk = src.read(262144)
+                        if not chunk:
+                            break
+                        dst.write(chunk)
+    writer.flush()
 
 
 def _dataset_dir(repo_id: str, home: Path | None = None) -> Path:

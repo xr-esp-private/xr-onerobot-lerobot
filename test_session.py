@@ -1,5 +1,6 @@
 import importlib.util
 import inspect
+import io
 import json
 import math
 import os
@@ -8,7 +9,9 @@ import threading
 import time
 import unittest
 import urllib.error
+import urllib.parse
 import urllib.request
+import zipfile
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -143,6 +146,11 @@ class CameraTopicTests(unittest.TestCase):
             "player-dialog",
             "释放示教臂",
             "/api/leader/release",
+            "dataset-select-all",
+            "download-selected",
+            "/api/datasets/download",
+            "下载所选",
+            "全选",
             'id="duration" name="duration_s" type="number" min="1" max="3600" step="1" value="300"',
         ):
             self.assertIn(text, html)
@@ -351,6 +359,127 @@ class DatasetTests(unittest.TestCase):
                 else:
                     os.environ["HF_LEROBOT_HOME"] = previous
 
+    def test_resolve_dirs_archive_filename_and_streaming_zip(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            for name, frames, vid in (("ep_a", 60, b"mp4-a"), ("ep_b", 90, b"mp4-b")):
+                root = home / "xr" / name
+                (root / "meta").mkdir(parents=True)
+                (root / "meta" / "info.json").write_text(
+                    json.dumps({"total_episodes": 1, "total_frames": frames, "fps": 30}),
+                    encoding="utf-8",
+                )
+                vfile = root / "videos" / "observation.images.head" / "chunk-000" / "file-000.mp4"
+                vfile.parent.mkdir(parents=True)
+                vfile.write_bytes(vid)
+
+            self.assertEqual(dataset_store.archive_filename(["xr/ep_a"]), "xr__ep_a.zip")
+            multi_name = dataset_store.archive_filename(
+                ["xr/ep_a", "xr/ep_b"], now=time.localtime(1700000000)
+            )
+            self.assertTrue(multi_name.startswith("lerobot_datasets_2items_"))
+            self.assertTrue(multi_name.endswith(".zip"))
+
+            with self.assertRaises(ValueError):
+                dataset_store.resolve_dataset_dirs([], home)
+
+            targets = dataset_store.resolve_dataset_dirs(["xr/ep_a", "xr/ep_a", "xr/ep_b"], home)
+            self.assertEqual([rid for rid, _ in targets], ["xr/ep_a", "xr/ep_b"])
+
+            buf = io.BytesIO()
+            dataset_store.write_datasets_zip(buf, targets)
+            buf.seek(0)
+            with zipfile.ZipFile(buf, "r") as zf:
+                self.assertIsNone(zf.testzip())
+                names = set(zf.namelist())
+                self.assertIn("xr/ep_a/meta/info.json", names)
+                self.assertIn("xr/ep_a/videos/observation.images.head/chunk-000/file-000.mp4", names)
+                self.assertIn("xr/ep_b/meta/info.json", names)
+                self.assertEqual(
+                    zf.getinfo("xr/ep_a/videos/observation.images.head/chunk-000/file-000.mp4").compress_type,
+                    zipfile.ZIP_STORED,
+                )
+                self.assertEqual(
+                    zf.getinfo("xr/ep_a/meta/info.json").compress_type,
+                    zipfile.ZIP_DEFLATED,
+                )
+                self.assertEqual(
+                    zf.read("xr/ep_b/videos/observation.images.head/chunk-000/file-000.mp4"),
+                    b"mp4-b",
+                )
+
+    def test_download_http_endpoint_single_all_multiselect_and_busy_guard(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            for name, payload in (("ep_1", b"video-1"), ("ep_2", b"video-2")):
+                root = home / "xr" / name
+                (root / "meta").mkdir(parents=True)
+                (root / "meta" / "info.json").write_text(
+                    json.dumps({"total_episodes": 1, "total_frames": 30, "fps": 30}),
+                    encoding="utf-8",
+                )
+                (root / "data").mkdir(parents=True)
+                (root / "data" / "ep.parquet").write_bytes(payload)
+
+            previous = os.environ.get("HF_LEROBOT_HOME")
+            prev_session = app.SESSION
+            os.environ["HF_LEROBOT_HOME"] = str(home)
+            app.SESSION = SimpleNamespace(status=lambda: {"mode": "idle", "phase": "idle"})
+            server = app.AppServer(("127.0.0.1", 0), app.Handler)
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            try:
+                base = f"http://127.0.0.1:{server.server_address[1]}/api/datasets/download"
+
+                with urllib.request.urlopen(f"{base}?repo_id=xr/ep_1") as resp:
+                    self.assertEqual(resp.status, 200)
+                    self.assertEqual(resp.headers["Content-Type"], "application/zip")
+                    self.assertIn("xr__ep_1.zip", resp.headers["Content-Disposition"])
+                    with zipfile.ZipFile(io.BytesIO(resp.read()), "r") as zf:
+                        self.assertIsNone(zf.testzip())
+                        self.assertIn("xr/ep_1/data/ep.parquet", zf.namelist())
+                        self.assertNotIn("xr/ep_2/data/ep.parquet", zf.namelist())
+
+                with urllib.request.urlopen(f"{base}?all=1") as resp:
+                    self.assertEqual(resp.status, 200)
+                    self.assertIn("lerobot_datasets_2items_", resp.headers["Content-Disposition"])
+                    with zipfile.ZipFile(io.BytesIO(resp.read()), "r") as zf:
+                        self.assertIsNone(zf.testzip())
+                        self.assertIn("xr/ep_1/data/ep.parquet", zf.namelist())
+                        self.assertIn("xr/ep_2/data/ep.parquet", zf.namelist())
+
+                form_bytes = urllib.parse.urlencode([("repo_id", "xr/ep_2"), ("repo_id", "xr/ep_1")]).encode("utf-8")
+                post_req = urllib.request.Request(
+                    base,
+                    data=form_bytes,
+                    method="POST",
+                    headers={"Content-Type": "application/x-www-form-urlencoded"},
+                )
+                with urllib.request.urlopen(post_req) as resp:
+                    self.assertEqual(resp.status, 200)
+                    with zipfile.ZipFile(io.BytesIO(resp.read()), "r") as zf:
+                        self.assertIsNone(zf.testzip())
+                        self.assertIn("xr/ep_1/data/ep.parquet", zf.namelist())
+                        self.assertIn("xr/ep_2/data/ep.parquet", zf.namelist())
+
+                with self.assertRaises(urllib.error.HTTPError) as ctx:
+                    urllib.request.urlopen(base)
+                self.assertEqual(ctx.exception.code, 400)
+
+                app.SESSION = SimpleNamespace(status=lambda: {"mode": "record", "phase": "recording"})
+                with self.assertRaises(urllib.error.HTTPError) as ctx:
+                    urllib.request.urlopen(f"{base}?repo_id=xr/ep_1")
+                self.assertEqual(ctx.exception.code, 409)
+            finally:
+                server.shutdown()
+                server.server_close()
+                thread.join(timeout=2)
+                app.SESSION = prev_session
+                if previous is None:
+                    os.environ.pop("HF_LEROBOT_HOME", None)
+                else:
+                    os.environ["HF_LEROBOT_HOME"] = previous
+
 
 class RecordConfigTests(unittest.TestCase):
     def test_dataset_create_kwargs_handles_modern_and_legacy_encoders(self):
@@ -462,12 +591,17 @@ class LeaderArmKeeperTests(unittest.TestCase):
             created.append(launcher)
             return launcher
 
-        keeper = session.LeaderArmKeeper(launcher_factory=factory, ready_timeout_s=1.0)
+        keeper = session.LeaderArmKeeper(
+            launcher_factory=factory,
+            ready_timeout_s=1.0,
+            settle_after_ready_s=0.0,
+        )
         self.assertFalse(keeper.is_alive())
         self.assertTrue(keeper.ensure_running("arm_record_node", "teleop"))
         self.assertTrue(keeper.is_alive())
         self.assertEqual(len(created), 1)
         self.assertEqual(created[0].waited[0][0], ("Ready to Run...",))
+        keeper.mark_handshake_ok()
 
         self.assertTrue(keeper.ensure_running("arm_record_node", "teleop"))
         self.assertEqual(len(created), 1)
@@ -532,6 +666,182 @@ class LeaderArmKeeperTests(unittest.TestCase):
         status_again = desk.release_leader()
         self.assertFalse(status_again["leader_hold"])
         self.assertEqual(status_again["notice"], "示教臂当前未运行")
+
+    def test_wait_for_handshake_and_leader_only_retry(self):
+        class FakeLauncher:
+            def __init__(self):
+                self.started = True
+                self.log_available = True
+                self._process = SimpleNamespace(poll=lambda: None)
+                self.offset = 128
+                self.markers_present = False
+                self.calls = []
+
+            def start(self):
+                return True
+
+            def log_offset(self):
+                return self.offset
+
+            def wait_for_log_markers(self, markers, start_offset, timeout_s):
+                self.calls.append((markers, start_offset, timeout_s))
+                return self.markers_present
+
+            def stop(self):
+                self.started = False
+
+        launcher = FakeLauncher()
+        keeper = session.LeaderArmKeeper(
+            launcher_factory=lambda exe, mode: launcher,
+            ready_timeout_s=0.1,
+            settle_after_ready_s=0.0,
+        )
+        keeper.ensure_running()
+        self.assertEqual(keeper.log_offset(), 128)
+        self.assertFalse(keeper.wait_for_handshake(128, timeout_s=0.01))
+        self.assertEqual(launcher.calls[-1][0], ("joystick_info:20 ",))
+        self.assertIsNone(keeper.wait_for_handshake(None, timeout_s=0.01))
+
+        published_leader = []
+        published_follower = []
+
+        class FakeMsg:
+            def __init__(self):
+                self.data = 0
+
+        class FakePub:
+            def __init__(self, sink):
+                self.sink = sink
+
+            def get_subscription_count(self):
+                return 1
+
+            def publish(self, msg):
+                self.sink.append(msg.data)
+                launcher.markers_present = True
+
+        fake_client = SimpleNamespace(
+            ros=SimpleNamespace(Int32=FakeMsg),
+            _pub_teleop_mode=FakePub(published_leader),
+            _pub_teleop_mode_follower=FakePub(published_follower),
+        )
+        robot = SimpleNamespace(client=fake_client)
+        cfg = SimpleNamespace(robot=SimpleNamespace(auto_enter_teleop=True, teleop_mode_enter_value=20, teleop_ready_delay_s=0.0))
+
+        session._confirm_leader_handshake(robot, cfg, keeper, 128)
+        self.assertEqual(published_leader, [20])
+        self.assertEqual(published_follower, [])
+
+    def test_confirm_leader_handshake_raises_after_three_failures(self):
+        class StubLauncher:
+            started = True
+            log_available = True
+            _process = SimpleNamespace(poll=lambda: None)
+
+            def start(self):
+                return True
+
+            def log_offset(self):
+                return 0
+
+            def wait_for_log_markers(self, markers, start_offset, timeout_s):
+                return False
+
+            def stop(self):
+                pass
+
+        keeper = session.LeaderArmKeeper(
+            launcher_factory=lambda exe, mode: StubLauncher(),
+            settle_after_ready_s=0.0,
+        )
+        keeper.ensure_running()
+        retries = []
+
+        class FakeMsg:
+            data = 0
+
+        class DeadPub:
+            def get_subscription_count(self):
+                return 1
+
+            def publish(self, msg):
+                retries.append(msg.data)
+
+        robot = SimpleNamespace(
+            client=SimpleNamespace(ros=SimpleNamespace(Int32=FakeMsg), _pub_teleop_mode=DeadPub())
+        )
+        cfg = SimpleNamespace(robot=SimpleNamespace(auto_enter_teleop=True, teleop_mode_enter_value=20, teleop_ready_delay_s=0.0))
+
+        with self.assertRaises(RuntimeError):
+            session._confirm_leader_handshake(robot, cfg, keeper, 0)
+        self.assertEqual(retries, [20, 20, 20])
+
+    def test_keeper_restarts_when_unhealthy_or_motors_disabled_in_log(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            created = []
+            healthy = [True]
+
+            class LogLauncher:
+                def __init__(self, idx):
+                    self.started = False
+                    self.log_available = True
+                    self._process = None
+                    self._log_path = Path(tmp) / f"arm_{idx}.log"
+                    self.stops = 0
+
+                def start(self):
+                    self.started = True
+                    self._process = SimpleNamespace(poll=lambda: None)
+                    self._log_path.write_text("Ready to Run...\n", encoding="utf-8")
+                    return True
+
+                def log_offset(self):
+                    return self._log_path.stat().st_size
+
+                def wait_for_log_markers(self, markers, start_offset, timeout_s):
+                    return True
+
+                def stop(self):
+                    self.stops += 1
+                    self.started = False
+                    self._process = SimpleNamespace(poll=lambda: 0)
+
+            def factory(exe, mode):
+                launcher = LogLauncher(len(created))
+                created.append(launcher)
+                return launcher
+
+            keeper = session.LeaderArmKeeper(
+                launcher_factory=factory,
+                ready_timeout_s=0.1,
+                settle_after_ready_s=0.0,
+                health_check=lambda: healthy[0],
+            )
+            self.assertTrue(keeper.ensure_running())
+            self.assertEqual(len(created), 1)
+
+            # Without mark_handshake_ok(), next ensure_running restarts cleanly.
+            self.assertTrue(keeper.ensure_running())
+            self.assertEqual(len(created), 2)
+            self.assertEqual(created[0].stops, 1)
+
+            keeper.mark_handshake_ok()
+            self.assertTrue(keeper.ensure_running())
+            self.assertEqual(len(created), 2)
+
+            # Unhealthy joint feedback triggers restart.
+            healthy[0] = False
+            self.assertTrue(keeper.ensure_running())
+            self.assertEqual(len(created), 3)
+            self.assertEqual(created[1].stops, 1)
+
+            healthy[0] = True
+            keeper.mark_handshake_ok()
+            with created[2]._log_path.open("a", encoding="utf-8") as fh:
+                fh.write("I arm_record_node: Arm left all motors disabled\n")
+            self.assertTrue(keeper.ensure_running())
+            self.assertEqual(len(created), 4)
+            self.assertEqual(created[2].stops, 1)
 
 
 if __name__ == "__main__":

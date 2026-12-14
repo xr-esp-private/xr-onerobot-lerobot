@@ -129,6 +129,32 @@
       padding: 10px 12px;
     }
     .datasets h2 { margin: 0; font-size: 0.95rem; }
+    .datasets-head {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+    .datasets-bulk {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+    .datasets-bulk label, .datasets li .row-pick {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      font-size: 0.86rem;
+      cursor: pointer;
+    }
+    .datasets li .row-pick { flex: 1 1 auto; min-width: 0; }
+    .datasets input[type="checkbox"] {
+      margin: 0;
+      width: 15px;
+      height: 15px;
+      flex: none;
+    }
     .datasets ul { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 6px; min-height: 0; overflow: auto; }
     .datasets li { display: flex; justify-content: space-between; gap: 8px; align-items: center; background: var(--wall); padding: 6px 8px; }
     .datasets li span { overflow-wrap: anywhere; }
@@ -319,7 +345,13 @@
         <p class="fine" id="head-msg" role="status"></p>
       </section>
       <section class="datasets" aria-label="已录数据">
-        <h2>已录数据</h2>
+        <div class="datasets-head">
+          <h2>已录数据</h2>
+          <div class="datasets-bulk">
+            <label><input type="checkbox" id="dataset-select-all">全选</label>
+            <button type="button" id="download-selected" disabled>下载所选</button>
+          </div>
+        </div>
         <ul id="dataset-list"></ul>
       </section>
     </div>
@@ -368,6 +400,8 @@
     const form = document.getElementById("record-form");
     const fields = [...form.querySelectorAll("input")];
     const datasetList = document.getElementById("dataset-list");
+    const datasetSelectAll = document.getElementById("dataset-select-all");
+    const downloadSelectedBtn = document.getElementById("download-selected");
     const headReadout = document.getElementById("head-readout");
     const headMsg = document.getElementById("head-msg");
     const headStepBtns = [...document.querySelectorAll(".head-step")];
@@ -388,6 +422,7 @@
     let spokenId = "";
     let lastDatasets = [];
     let datasetRenderSig = "";
+    const selectedDatasets = new Set();
     let streamsActive = false;
     const streamControllers = new Map();
     const streamTimers = new Map();
@@ -576,27 +611,95 @@
       return text;
     }
 
+    function triggerArchiveDownload(repoIds, downloadAll) {
+      const formEl = document.createElement("form");
+      formEl.method = "POST";
+      formEl.action = "/api/datasets/download";
+      formEl.style.display = "none";
+      if (downloadAll) {
+        const input = document.createElement("input");
+        input.type = "hidden";
+        input.name = "all";
+        input.value = "1";
+        formEl.append(input);
+      } else {
+        for (const repoId of repoIds) {
+          const input = document.createElement("input");
+          input.type = "hidden";
+          input.name = "repo_id";
+          input.value = repoId;
+          formEl.append(input);
+        }
+      }
+      document.body.append(formEl);
+      formEl.submit();
+      formEl.remove();
+    }
+
+    function syncDatasetSelectionUi() {
+      const phase = phaseEl.dataset.phase || "idle";
+      const mode = phaseEl.dataset.mode || "";
+      const recording = mode === "record" && phase !== "idle";
+      const validIds = new Set(lastDatasets.map((row) => row.repo_id));
+      for (const id of [...selectedDatasets]) {
+        if (!validIds.has(id)) selectedDatasets.delete(id);
+      }
+      const total = lastDatasets.length;
+      const count = selectedDatasets.size;
+      datasetSelectAll.disabled = total === 0;
+      datasetSelectAll.checked = total > 0 && count === total;
+      datasetSelectAll.indeterminate = count > 0 && count < total;
+      downloadSelectedBtn.disabled = recording || count === 0;
+      if (count === 0) {
+        downloadSelectedBtn.textContent = "下载所选";
+      } else if (count === total) {
+        downloadSelectedBtn.textContent = "下载全部 (" + count + ")";
+      } else {
+        downloadSelectedBtn.textContent = "下载所选 (" + count + ")";
+      }
+    }
+
     function renderDatasets(rows) {
       const phase = phaseEl.dataset.phase || "idle";
       const mode = phaseEl.dataset.mode || "";
       const busy = phase !== "idle";
       const recording = mode === "record" && busy;
+      const validIds = new Set(rows.map((row) => row.repo_id));
+      for (const id of [...selectedDatasets]) {
+        if (!validIds.has(id)) selectedDatasets.delete(id);
+      }
       const sig = JSON.stringify(
         rows.map((row) => [row.repo_id, row.episodes, row.duration_s, (row.videos || []).length])
       ) + "|" + busy + "|" + recording;
-      if (sig === datasetRenderSig) return;
+      if (sig === datasetRenderSig) {
+        syncDatasetSelectionUi();
+        return;
+      }
       datasetRenderSig = sig;
       datasetList.replaceChildren();
       if (!rows.length) {
         const empty = document.createElement("li");
         empty.textContent = "还没有录制数据";
         datasetList.append(empty);
+        syncDatasetSelectionUi();
         return;
       }
       for (const row of rows) {
         const li = document.createElement("li");
+        const pick = document.createElement("label");
+        pick.className = "row-pick";
+        const checkbox = document.createElement("input");
+        checkbox.type = "checkbox";
+        checkbox.className = "dataset-check";
+        checkbox.checked = selectedDatasets.has(row.repo_id);
+        checkbox.addEventListener("change", () => {
+          if (checkbox.checked) selectedDatasets.add(row.repo_id);
+          else selectedDatasets.delete(row.repo_id);
+          syncDatasetSelectionUi();
+        });
         const text = document.createElement("span");
         text.textContent = datasetRowLabel(row);
+        pick.append(checkbox, text);
         const actions = document.createElement("div");
         actions.className = "row-actions";
         if (row.videos && row.videos.length) {
@@ -607,15 +710,22 @@
           playBtn.addEventListener("click", () => openPlayer(row));
           actions.append(playBtn);
         }
+        const dlBtn = document.createElement("button");
+        dlBtn.type = "button";
+        dlBtn.textContent = "下载";
+        dlBtn.disabled = recording;
+        dlBtn.addEventListener("click", () => triggerArchiveDownload([row.repo_id], false));
+        actions.append(dlBtn);
         const delBtn = document.createElement("button");
         delBtn.type = "button";
         delBtn.textContent = "删除";
         delBtn.disabled = recording;
         delBtn.addEventListener("click", () => removeDataset(row.repo_id));
         actions.append(delBtn);
-        li.append(text, actions);
+        li.append(pick, actions);
         datasetList.append(li);
       }
+      syncDatasetSelectionUi();
     }
 
     async function loadDatasets() {
@@ -677,6 +787,25 @@
       });
     }
     headCenterBtn.addEventListener("click", () => postHead("/api/head/center"));
+    datasetSelectAll.addEventListener("change", () => {
+      if (datasetSelectAll.checked) {
+        for (const row of lastDatasets) selectedDatasets.add(row.repo_id);
+      } else {
+        selectedDatasets.clear();
+      }
+      for (const checkbox of datasetList.querySelectorAll(".dataset-check")) {
+        checkbox.checked = datasetSelectAll.checked;
+      }
+      syncDatasetSelectionUi();
+    });
+    downloadSelectedBtn.addEventListener("click", () => {
+      if (selectedDatasets.size === 0) return;
+      const chosen = lastDatasets
+        .map((row) => row.repo_id)
+        .filter((repoId) => selectedDatasets.has(repoId));
+      if (!chosen.length) return;
+      triggerArchiveDownload(chosen, false);
+    });
 
     const MJPEG_FRAME_LIMIT = 4 * 1024 * 1024;
     const MJPEG_HEADER_LIMIT = 512;

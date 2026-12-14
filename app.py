@@ -18,7 +18,7 @@ from urllib.parse import parse_qs, urlsplit
 import dataset_store
 from cameras import ARM_KEYS, NAMES, CameraHub
 from head_control import HeadController, default_head_status, parse_head_step
-from session import Session, SessionBusy, SessionIdle, parse_record_form
+from session import LeaderArmKeeper, Session, SessionBusy, SessionIdle, parse_record_form
 
 INDEX = Path(__file__).resolve().parent / "static" / "index.html"
 SESSION: Session | None = None
@@ -47,6 +47,12 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/datasets":
             self._send_json(200, {"datasets": dataset_store.list_datasets()})
             return
+        if path == "/api/datasets/download":
+            params = parse_qs(parsed.query)
+            all_flag = (params.get("all") or [""])[0].strip().lower() in ("1", "true", "yes")
+            repo_ids = [item for item in params.get("repo_id", []) if item]
+            self._handle_dataset_download(repo_ids, all_flag)
+            return
         if path == "/api/datasets/video":
             params = parse_qs(parsed.query)
             repo_id = (params.get("repo_id") or [""])[0]
@@ -68,7 +74,15 @@ class Handler(BaseHTTPRequestHandler):
         self._send_json(404, {"ok": False, "error": "没有这个地址。"})
 
     def do_POST(self) -> None:
-        path = self.path.split("?", 1)[0]
+        path = urlsplit(self.path).path
+        if path == "/api/datasets/download":
+            try:
+                repo_ids, all_flag = self._download_body()
+            except ValueError as exc:
+                self._send_json(400, {"ok": False, "error": str(exc)})
+                return
+            self._handle_dataset_download(repo_ids, all_flag)
+            return
         try:
             body = self._body()
             if path == "/api/teleop/start":
@@ -126,6 +140,57 @@ class Handler(BaseHTTPRequestHandler):
         if not isinstance(data, dict):
             raise ValueError("请求格式不正确。")
         return data
+
+    def _download_body(self) -> tuple[list[str], bool]:
+        length = int(self.headers.get("Content-Length", "0") or 0)
+        if length > 65536:
+            raise ValueError("请求太大。")
+        raw = self.rfile.read(length) if length > 0 else b""
+        try:
+            text = raw.decode("utf-8")
+        except UnicodeError:
+            raise ValueError("请求格式不正确。") from None
+        ctype = (self.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
+        if ctype == "application/json":
+            try:
+                data = json.loads(text) if text.strip() else {}
+            except json.JSONDecodeError:
+                raise ValueError("请求格式不正确。") from None
+            if not isinstance(data, dict):
+                raise ValueError("请求格式不正确。")
+            all_flag = bool(data.get("all", False))
+            repo_ids = data.get("repo_ids")
+            if repo_ids is None:
+                repo_ids = [data["repo_id"]] if data.get("repo_id") else []
+            if not isinstance(repo_ids, list):
+                raise ValueError("请求格式不正确。")
+            return [str(item) for item in repo_ids if item], all_flag
+        params = parse_qs(text)
+        all_flag = (params.get("all") or [""])[0].strip().lower() in ("1", "true", "yes")
+        repo_ids = [item for item in params.get("repo_id", []) if item]
+        return repo_ids, all_flag
+
+    def _handle_dataset_download(self, repo_ids: list[str], download_all: bool) -> None:
+        if _recording():
+            self._send_json(409, {"ok": False, "error": "正在录制或保存，先结束后再下载。"})
+            return
+        if download_all:
+            repo_ids = [row["repo_id"] for row in dataset_store.list_datasets()]
+        try:
+            targets = dataset_store.resolve_dataset_dirs(repo_ids)
+        except ValueError as exc:
+            self._send_json(400, {"ok": False, "error": str(exc)})
+            return
+        filename = dataset_store.archive_filename([rid for rid, _ in targets])
+        self.send_response(200)
+        self.send_header("Content-Type", "application/zip")
+        self.send_header("Content-Disposition", f'attachment; filename="{filename}"')
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        try:
+            dataset_store.write_datasets_zip(self.wfile, targets)
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, TimeoutError):
+            return
 
     def _stream(self, name: str) -> None:
         self.send_response(200)
@@ -288,6 +353,13 @@ def _lan_url(port: int) -> str:
     return f"http://{ip}:{port}"
 
 
+def _leader_joints_ok() -> bool:
+    if HUB is None:
+        return True
+    joints = HUB.joints()
+    return bool(joints.get("leader_left", {}).get("ok")) and bool(joints.get("leader_right", {}).get("ok"))
+
+
 def main() -> None:
     global SESSION, HUB, HEAD
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
@@ -299,7 +371,7 @@ def main() -> None:
     HUB.start()
     HEAD = HeadController()
     HEAD.start()
-    SESSION = Session()
+    SESSION = Session(leader_keeper=LeaderArmKeeper(health_check=_leader_joints_ok))
     server = AppServer((args.host, args.port), Handler)
     print(f"本机打开 http://127.0.0.1:{args.port}", flush=True)
     if args.host in ("0.0.0.0", "::"):
